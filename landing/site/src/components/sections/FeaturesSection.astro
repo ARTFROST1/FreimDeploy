@@ -1,0 +1,433 @@
+---
+/**
+ * ============================================================================
+ *  FEATURES — сетка возможностей. Данные из коллекции `features`
+ *  (`src/content/home/features.json`), заголовки — из синглтона
+ *  `sections.features`, поэтому весь текст правится из портала.
+ * ----------------------------------------------------------------------------
+ *  ВАРИАНТЫ (`variant`) — только оформление, данные и `data-cms` одинаковые:
+ *
+ *  • `grid` (дефолт) — четыре колонки карточек `.card`, как было. Смонтирован
+ *    на `/ui-kit/` и на главной шаблона; трогать его нельзя.
+ *
+ *  • `lattice` — «решётка по волоску» из прототипа v9 (`.lat`/`.lat__c`):
+ *    ячейки разделены линиями в 1px (`--color-line`), вся решётка в общей
+ *    рамке со скруглением плоскости. Фон решётки — линия, фон ячейки —
+ *    `--color-surface`; сам зазор в 1px и есть «волосок», отдельных бордеров
+ *    у ячеек нет (иначе на стыке получилось бы 2px).
+ *
+ *  ПОЧЕМУ ШИРОКИЕ ЯЧЕЙКИ. 14 карточек в сетке из 4 колонок дали бы 2 дырки
+ *  в последнем ряду. Две карточки (`wideIndexes`, по умолчанию первая и
+ *  десятая) занимают по 2 колонки: 12 обычных + 2×2 = 16 ячеек = 4 ряда
+ *  ровно, без пустот. То же и на 2 колонках (широкая = целый ряд), и на
+ *  одной (широкая перестаёт быть широкой). Арифметику стережёт `holesAt()`
+ *  ниже — она валит сборку, а не оставляет дырку в макете.
+ *
+ *  МИНИ-ГРАФИКА живёт ровно в широких ячейках (на них есть место):
+ *  конвейер из семи точек и миниатюра окна редактора. Обе — `aria-hidden`,
+ *  это иллюстрации, а не контент. Точки конвейера загораются по очереди при
+ *  въезде в кадр (скрипт внизу файла; `prefers-reduced-motion` — все сразу,
+ *  без анимации; SPA-навигация — teardown на `astro:before-swap`).
+ *
+ *  РАДИУСЫ. Прототип: плоскость решётки — 20px (`--radius-lg`), окно
+ *  редактора и пиктограмма — 12px (`--radius-md`). Именно так подписаны
+ *  ступени в `global.css` («управление — md, плоскости — lg»), поэтому здесь
+ *  берутся эти два токена, а не `rounded-xl`/`rounded-2xl` (28px и 1rem —
+ *  разъехались бы с прототипом).
+ * ============================================================================
+ */
+import { localeFrom } from '../../i18n';
+import { tEntry, tList } from '../../lib/i18n-content';
+
+/**
+ * ПОРЯДОК КАРТОЧЕК ЗДЕСЬ ЗНАЧИМ: `wideIndexes` привязывает широкие ячейки к
+ * позициям 0 и 9, то есть к порядку в файле контента. `getCollection()` сам по
+ * себе отдаёт элементы по алфавиту `id` и это ломает — порядок восстанавливает
+ * `tList()` (см. её доккоммент и `lib/collections.ts`).
+ */
+const locale = localeFrom(Astro.currentLocale);
+const FEATURES = await tList(locale, 'features');
+const T = (await tEntry(locale, 'sections')).features;
+
+/** Иконка — это SVG-путь, а не эмодзи. Путь может начинаться и с `M`, и с `m`
+ *  (относительный moveto): половина иконок в features.json — строчные, и
+ *  проверка `startsWith('M')` печатала их текстом прямо в карточке. */
+const isPath = (icon: string) => /^[Mm][\s\d.,-]/.test(icon);
+
+interface Props {
+  eyebrow?: string;
+  title?: string;
+  subtitle?: string;
+  /** `grid` — карточки шаблона; `lattice` — решётка по волоску (прототип v9). */
+  variant?: 'grid' | 'lattice';
+  /** Индексы карточек на 2 колонки (только `lattice`). Прототип: 0 и 9. */
+  wideIndexes?: number[];
+  /** Снять верхний отступ секции — когда блок идёт вплотную к предыдущему. */
+  tightTop?: boolean;
+  /** `id` секции для якоря. */
+  id?: string;
+  /** See IntroSection's `cmsScope` prop — same override mechanism. */
+  cmsScope?: string;
+}
+const {
+  eyebrow = T.eyebrow,
+  title = T.title,
+  subtitle = T.subtitle,
+  variant = 'grid',
+  wideIndexes = [0, 9],
+  tightTop = false,
+  id = 'features',
+  cmsScope = 'sections::features',
+} = Astro.props;
+
+const WIDE = new Set(wideIndexes);
+
+/**
+ * BENTO CELL COUNT RULE: решётка обязана заполняться без дыр на КАЖДОМ числе
+ * колонок. Считаем раскладку так же, как это сделает CSS-автопоток: широкая
+ * карточка, не влезающая в остаток строки, переносится и оставляет за собой
+ * пустые ячейки. Ненулевой ответ = дырка в макете, и лучше уронить сборку,
+ * чем показать её клиенту.
+ */
+function holesAt(cols: number): number {
+  let used = 0;
+  let holes = 0;
+  for (let i = 0; i < FEATURES.length; i++) {
+    const w = cols > 1 && WIDE.has(i) ? 2 : 1;
+    const col = used % cols;
+    if (col + w > cols) {
+      holes += cols - col; // остаток строки, который широкая ячейка перепрыгнула
+      used += cols - col;
+    }
+    used += w;
+  }
+  const tail = used % cols;
+  if (tail) holes += cols - tail; // недобранный последний ряд
+  return holes;
+}
+
+if (variant === 'lattice') {
+  for (const cols of [4, 2, 1]) {
+    const holes = holesAt(cols);
+    if (holes) {
+      throw new Error(
+        `<FeaturesSection variant="lattice">: при ${cols} колонках в решётке ${holes} пустых ячеек. ` +
+          `Карточек ${FEATURES.length}, широких ${WIDE.size} (индексы ${wideIndexes.join(', ')}). ` +
+          'Поправьте wideIndexes или число карточек в features.json.',
+      );
+    }
+  }
+}
+
+/** Мини-графика широких ячеек — по позиции, как в прототипе v9. */
+const MINI: Record<number, 'pipe' | 'window'> = { 0: 'pipe', 9: 'window' };
+/** Точек в мини-конвейере — столько же этапов, сколько в пайплайне деплоя. */
+const PIPE_DOTS = 7;
+---
+{
+  variant === 'lattice' ? (
+    <section
+      id={id}
+      class:list={['section', tightTop && 'section--tight-top']}
+    >
+      <div class="container-page">
+        <div class="lat-head" data-reveal>
+          <p class="eyebrow lat-opt" data-cms={`${cmsScope}.eyebrow`}>{eyebrow}</p>
+          <h2 class="lat-h2" data-cms={`${cmsScope}.title`}>{title}</h2>
+          <p class="lat-lead lat-opt" data-cms={`${cmsScope}.subtitle`}>{subtitle}</p>
+        </div>
+
+        <dl class="lat" data-reveal style="transition-delay: 70ms">
+          {FEATURES.map((f, i) => (
+            <div class:list={['lat-c', WIDE.has(i) && 'lat-c--wide']}>
+              <span class="lat-ic" aria-hidden="true">
+                {isPath(f.icon) ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d={f.icon} />
+                  </svg>
+                ) : (
+                  <span class="lat-emoji">{f.icon}</span>
+                )}
+              </span>
+              <dt class="lat-t" data-cms={`features:${f.id}:title`}>{f.title}</dt>
+              <dd class="lat-d" data-cms={`features:${f.id}:description`}>{f.description}</dd>
+              {MINI[i] === 'pipe' && (
+                <div class="mini mini-pipe" data-pipe aria-hidden="true">
+                  {Array.from({ length: PIPE_DOTS }).map((_, k) => (
+                    <Fragment>
+                      {k > 0 && <u />}
+                      <i />
+                    </Fragment>
+                  ))}
+                </div>
+              )}
+              {MINI[i] === 'window' && (
+                <div class="mini mini-win" aria-hidden="true">
+                  <b />
+                  <s />
+                  <s />
+                  <s />
+                </div>
+              )}
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
+  ) : (
+    <section id={id} class:list={['section', tightTop && 'section--tight-top', 'bg-surface']}>
+      <div class="container-page">
+        <div class="mx-auto max-w-2xl text-center">
+          <p class="eyebrow mb-3" data-cms={`${cmsScope}.eyebrow`}>{eyebrow}</p>
+          <h2 class="text-3xl font-bold md:text-4xl" data-cms={`${cmsScope}.title`}>{title}</h2>
+          <p class="mt-4 text-muted" data-cms={`${cmsScope}.subtitle`}>{subtitle}</p>
+        </div>
+
+        <div class="mt-12 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+          {FEATURES.map((f) => (
+            <div class="card p-6">
+              <div class="flex h-12 w-12 items-center justify-center rounded-lg bg-accent/10 text-accent">
+                {isPath(f.icon) ? (
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d={f.icon} />
+                  </svg>
+                ) : (
+                  <span class="text-2xl">{f.icon}</span>
+                )}
+              </div>
+              <h3 class="mt-5 text-lg font-semibold" data-cms={`features:${f.id}:title`}>{f.title}</h3>
+              <p class="mt-2 text-sm text-muted" data-cms={`features:${f.id}:description`}>{f.description}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  )
+}
+
+<style>
+  /* ══ variant="lattice" ══ Прототип v9, слайд 9 «Возможности». ══════════ */
+
+  /* Шапка блока: слева, шириной в 46rem — мера `.slide__head` прототипа. */
+  .lat-head {
+    max-width: 46rem;
+  }
+  /* Надзаголовок и подзаголовок в этом блоке прототипа пустые. Элементы всё
+     равно печатаются: на них висит `data-cms`, и без них поле исчезло бы из
+     портала (и из рот-гварда annotations.test.ts). Пустой — не занимает
+     места. */
+  .lat-opt:empty {
+    display: none;
+  }
+  .lat-h2 {
+    margin: 0;
+    font-weight: 800;
+    font-size: clamp(1.85rem, 3.3vw, 2.9rem);
+    letter-spacing: -0.035em;
+    line-height: 1.03;
+  }
+  .eyebrow.lat-opt {
+    margin-bottom: 0.75rem;
+  }
+  .lat-lead {
+    margin: 1.5rem 0 0;
+    color: var(--color-muted);
+    font-size: clamp(1.0625rem, 1.25vw, 1.28rem);
+    line-height: 1.62;
+  }
+
+  /* Решётка. Фон = линия, зазор 1px = сам «волосок»; у ячеек бордеров нет. */
+  .lat {
+    margin: clamp(40px, 4.5vw, 64px) 0 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    background: var(--color-line);
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  /* Брейкпоинты прототипа: 4 колонки → 2 (<1024px) → 1 (<600px). На одной
+     колонке широкая ячейка перестаёт быть широкой — иначе `span 2` в сетке
+     из одной колонки просто схлопнется, а хуже — потянет решётку вширь. */
+  @media (min-width: 600px) {
+    .lat {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .lat-c--wide {
+      grid-column: span 2;
+    }
+  }
+  @media (min-width: 1024px) {
+    .lat {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  .lat-c {
+    background: var(--color-surface);
+    padding: clamp(20px, 2vw, 28px);
+    display: grid;
+    align-content: start;
+    gap: 14px;
+    transition: background-color 0.5s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  /* Ховер прототипа — #fafaf8, ровно между бумагой и белым; берём смесью
+     двух токенов, чтобы не заводить хардкод. */
+  .lat-c:hover {
+    background: color-mix(in srgb, var(--color-paper) 45%, var(--color-surface));
+  }
+
+  /* Пиктограмма 40×40, r12, штрих 1.5 — общий приём прототипа (`.ic`). */
+  .lat-ic {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--color-line);
+    background: var(--color-paper);
+    color: var(--color-ink);
+    transition: transform 0.5s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .lat-c:hover .lat-ic {
+    transform: translateY(-2px);
+  }
+  .lat-ic svg {
+    width: 19px;
+    height: 19px;
+  }
+  .lat-emoji {
+    font-size: 19px;
+    line-height: 1;
+  }
+
+  .lat-t {
+    font-weight: 700;
+    font-size: 1.0625rem;
+    letter-spacing: -0.015em;
+    line-height: 1.3;
+    color: var(--color-ink);
+  }
+  .lat-d {
+    margin: 0;
+    color: var(--color-muted);
+    font-size: 0.9375rem;
+    line-height: 1.6;
+  }
+
+  /* ── Мини-графика широких ячеек ── */
+  .mini {
+    margin-top: 4px;
+  }
+  /* Конвейер: 7 точек, 6 перемычек. Точка загорается зелёным = «работает»
+     (единственный хроматический цвет страницы). */
+  .mini-pipe {
+    display: flex;
+    align-items: center;
+  }
+  .mini-pipe i {
+    width: 9px;
+    height: 9px;
+    flex: none;
+    border-radius: 50%;
+    border: 1.5px solid var(--color-line-strong);
+  }
+  .mini-pipe u {
+    flex: 1;
+    height: 1px;
+    background: var(--color-line-strong);
+    text-decoration: none;
+  }
+  .mini-pipe i[data-on] {
+    background: var(--color-success);
+    border-color: var(--color-success);
+  }
+  /* Окно редактора: шапка + три строки текста убывающей плотности. */
+  .mini-win {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    background: var(--color-paper);
+  }
+  .mini-win b {
+    display: block;
+    height: 22px;
+    border-bottom: 1px solid var(--color-line);
+    background: var(--color-surface);
+  }
+  .mini-win s {
+    display: block;
+    height: 7px;
+    margin: 12px 14px 0;
+    border-radius: 3px;
+    background: var(--color-line-strong);
+    text-decoration: none;
+  }
+  .mini-win s + s {
+    width: 62%;
+    opacity: 0.55;
+  }
+  .mini-win s + s + s {
+    width: 78%;
+    opacity: 0.32;
+    margin-bottom: 14px;
+  }
+</style>
+
+<script>
+  /**
+   * Мини-конвейер в широкой ячейке: точки загораются по очереди, когда блок
+   * въезжает в кадр. Свой IntersectionObserver (не `data-reveal`) нужен из-за
+   * поочерёдности — штатная система появления умеет только показать элемент
+   * целиком.
+   *
+   * `prefers-reduced-motion` и отсутствие IO — все точки сразу зажжены (кадр
+   * тот же, просто без анимации). SPA-safe: наблюдатели и отложенные таймеры
+   * снимаются на `astro:before-swap`, инициализация — на `astro:page-load`.
+   */
+  const observers: IntersectionObserver[] = [];
+  const timers: number[] = [];
+
+  function teardown(): void {
+    while (observers.length) observers.pop()!.disconnect();
+    while (timers.length) window.clearTimeout(timers.pop()!);
+  }
+  document.addEventListener('astro:before-swap', teardown);
+
+  function init(): void {
+    teardown();
+    const pipes = Array.from(document.querySelectorAll<HTMLElement>('[data-pipe]'));
+    if (!pipes.length) return;
+
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
+    pipes.forEach((pipe) => {
+      const dots = Array.from(pipe.querySelectorAll('i'));
+      if (!dots.length) return;
+
+      if (reduce || !('IntersectionObserver' in window)) {
+        dots.forEach((d) => d.setAttribute('data-on', ''));
+        return;
+      }
+
+      const io = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting) return;
+            io.disconnect();
+            dots.forEach((d, i) => {
+              timers.push(window.setTimeout(() => d.setAttribute('data-on', ''), 300 + i * 130));
+            });
+          });
+        },
+        { threshold: 0.4 },
+      );
+      io.observe(pipe);
+      observers.push(io);
+    });
+  }
+
+  document.addEventListener('astro:page-load', init);
+</script>

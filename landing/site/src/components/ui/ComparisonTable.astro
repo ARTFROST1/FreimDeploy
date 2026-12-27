@@ -1,0 +1,172 @@
+---
+/**
+ * ComparisonTable — responsive comparison matrix (pattern from FNO).
+ * Booleans render as ✓ / —; выделенная колонка получает либо лёгкую заливку
+ * акцентом (`highlightStyle="tint"`, умолчание), либо полную инверсию
+ * (`highlightStyle="invert"`). Инверсия нужна там, где акцент страницы — сам
+ * чернильный цвет: заливка 10 % от него даёт неразличимый серый.
+ * НА УЗКОМ ЭКРАНЕ ТАБЛИЦА СТАНОВИТСЯ КАРТОЧКАМИ. Четыре колонки в 350
+ * пикселей не помещаются никак, а прокрутка внутри контейнера прячет ровно
+ * то, ради чего таблицу читают: выделенная колонка — последняя, и на телефоне
+ * её не было видно вовсе, без единого признака, что справа что-то есть.
+ * Поэтому ниже 640px каждая строка разворачивается в карточку: заголовок
+ * строки сверху, под ним по строке на колонку — «название колонки → значение».
+ * Разметка при этом остаётся ОДНОЙ таблицей (семантика, скринридер,
+ * контракт с CMS), а названия колонок печатает CSS из `data-col`.
+ *
+ * Usage:
+ *   <ComparisonTable
+ *     caption="Сравнение тарифов"
+ *     headers={['', 'Базовый', 'Оптимальный']}
+ *     rows={[
+ *       { label: 'Поддержка', values: [true, true] },
+ *       { label: 'Срок', values: ['5 дней', '3 дня'] },
+ *     ]}
+ *     highlight={2}
+ *   />
+ */
+interface Row {
+  label: string;
+  values: (string | boolean)[];
+}
+interface Props {
+  headers: string[];
+  rows: Row[];
+  caption?: string;
+  /** 1-based index of the column to visually highlight. */
+  highlight?: number;
+  /** `tint` — заливка акцентом 10 %; `invert` — колонка залита акцентом
+   *  целиком, текст светлый. */
+  highlightStyle?: 'tint' | 'invert';
+  class?: string;
+}
+const {
+  headers,
+  rows,
+  caption,
+  highlight,
+  highlightStyle = 'tint',
+  class: className = '',
+} = Astro.props;
+
+const inverted = highlightStyle === 'invert';
+/** Шапка выделенной колонки. При инверсии она же скругляет верх колонки. */
+const headCell = inverted
+  ? 'bg-accent text-accent-ink rounded-t-[--radius-lg]'
+  : 'bg-accent/10 text-accent';
+/**
+ * Ячейка тела выделенной колонки. `text-muted` навешивается ТОЛЬКО на
+ * невыделенные ячейки: обе утилиты живут в одном слое, и порядок в `class:list`
+ * ничего не решает — побеждает та, что позже в собранном CSS. На инверсии это
+ * давало серый текст на чернильном фоне, то есть провал по контрасту.
+ */
+const bodyCell = inverted ? 'bg-accent text-accent-ink font-semibold' : 'bg-accent/5';
+---
+<div class={`cmp-wrap overflow-x-auto rounded-xl border border-line ${className}`}>
+  <table class="w-full min-w-[560px] border-collapse text-sm">
+    {caption && <caption class="sr-only">{caption}</caption>}
+    <thead>
+      <tr class="border-b border-line bg-surface">
+        {
+          headers.map((h, i) => (
+            <th
+              scope="col"
+              class:list={[
+                'px-4 py-3 text-left font-semibold',
+                i === highlight ? headCell : '',
+              ]}
+            >
+              {h}
+            </th>
+          ))
+        }
+      </tr>
+    </thead>
+    <tbody>
+      {
+        rows.map((row) => (
+          <tr class="border-b border-line last:border-b-0">
+            <th scope="row" class="px-4 py-3 text-left font-medium">
+              {row.label}
+            </th>
+            {row.values.map((v, i) => (
+              <td
+                data-col={headers[i + 1]}
+                class:list={[
+                  'px-4 py-3',
+                  i + 1 === highlight ? bodyCell : 'text-muted',
+                ]}
+              >
+                {typeof v === 'boolean' ? (
+                  v ? (
+                    <span class="font-semibold text-success" aria-label="Да">✓</span>
+                  ) : (
+                    <span class="text-line" aria-label="Нет">—</span>
+                  )
+                ) : (
+                  v
+                )}
+              </td>
+            ))}
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</div>
+
+<style>
+  @media (max-width: 639px) {
+    .cmp-wrap {
+      overflow-x: visible;
+      border: 0;
+      border-radius: 0;
+    }
+    .cmp-wrap table {
+      min-width: 0;
+      display: block;
+    }
+    /* Шапку прячем: её содержимое возвращается в каждую ячейку через
+       `data-col` — иначе название колонки осталось бы за экраном. */
+    .cmp-wrap thead {
+      display: none;
+    }
+    .cmp-wrap tbody,
+    .cmp-wrap tr {
+      display: block;
+    }
+    .cmp-wrap tr {
+      margin-bottom: 14px;
+      border: 1px solid var(--color-line);
+      border-radius: var(--radius-lg, 14px);
+      overflow: hidden;
+      background: var(--color-surface);
+    }
+    .cmp-wrap tr:last-child {
+      margin-bottom: 0;
+    }
+    .cmp-wrap th[scope='row'] {
+      display: block;
+      padding: 12px 14px 8px;
+      font-size: 1rem;
+    }
+    .cmp-wrap td {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 9px 14px;
+      border-top: 1px solid var(--color-line);
+      text-align: right;
+    }
+    .cmp-wrap td::before {
+      content: attr(data-col);
+      flex: none;
+      max-width: 45%;
+      text-align: left;
+      font-size: 0.8125rem;
+      line-height: 1.35;
+      opacity: 0.72;
+    }
+  }
+</style>

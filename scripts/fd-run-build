@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+#
+# fd-run-build — run a project's install/build step as its own unprivileged user.
+#
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-run-build.
+#
+# ─── Зачем ───────────────────────────────────────────────────────────────────
+#
+# `npm install` и `npm run build` выполняют код из репозитория и ВСЕХ его
+# зависимостей. До этого хелпера они шли под сервисным пользователем панели, и
+# на живом хосте это означало буквально следующее (проверено):
+#
+#   read /opt/frostdeploy/.env: YES  — то есть ENCRYPTION_KEY
+#   read the panel database:    YES
+#   read the portal env:        YES
+#   talk to Caddy admin:        YES
+#
+# Одной скомпрометированной npm-зависимости в любом проекте хватало, чтобы
+# расшифровать все SSH-ключи и GitHub-токены платформы. Эскалация не требовалась.
+#
+# Здесь сборка уходит под `fd-<project>`: у него нет доступа ни к .env панели, ни
+# к базе, ни к сокету Caddy, ни к деревьям соседних проектов.
+#
+# ─── Почему отдельный хелпер, а не `sudo -u` ────────────────────────────────
+#
+# sudoers пришлось бы расширить runas-спецификацией с globом (`ALL=(fd-*)`), а
+# аудит 30.07.2026 (C-3) — это ровно история про то, как globы в sudoers
+# сопоставляются через fnmatch() по СКЛЕЕННОЙ argv и без FNM_PATHNAME. Здесь
+# правило остаётся прежним: «разрешено запускать один root-owned хелпер», а
+# проверки живут в коде, где их видно.
+#
+# ─── Usage (контракт для server/src/pipeline/build-user.ts) ─────────────────
+#
+#   render frame+script | sudo /usr/local/lib/frostdeploy/fd-run-build --env-stdin <user> <cwd>
+#       выполнить скрипт как <user> в каталоге <cwd>. И скрипт, И окружение
+#       сборки приходят на stdin одним кадром:
+#
+#           FD-ENV-V1 <count>\n
+#           NAME=VALUE\0NAME=VALUE\0…      (ровно <count> записей)
+#           <скрипт до конца stdin>
+#
+#       Кадр появился по QA F-2 (2026-08-28). Раньше окружение ехало хвостом
+#       argv — и sudo писал СВОЮ argv в журнал, так что значение переменной,
+#       помеченной владельцем «в сборку», лежало сырьём в
+#       `journalctl -u frostdeploy`:
+#         sudo[117890]: frostdeploy : (command continued) … QA_LEAK_TOKEN=qa-leak-canary-8842
+#       Это хуже задокументированного риска «видно в ps»: журнал на диске, он
+#       переживает перезагрузку и уезжает в экспорты и бэкапы. Разделитель —
+#       NUL, потому что значение переменной может содержать что угодно, кроме
+#       него (через execve оно тоже не прошло бы); счётчик — чтобы знать, где
+#       кончается окружение и начинается скрипт, не ища сигнатуру, которую
+#       значение могло бы подделать.
+#
+#   render script | sudo /usr/local/lib/frostdeploy/fd-run-build <user> <cwd> [VAR=VAL ...]
+#       ПРЕЖНИЙ контракт: окружение хвостом argv. Оставлен ради разъезда версий
+#       (панель старше хелпера — обычное состояние парка, который обновляется по
+#       одному хосту). Значения в этой форме по-прежнему попадают в журнал sudo,
+#       поэтому панель ходит сюда только после отказа новой формы и пишет об
+#       этом в лог деплоя.
+#
+#   sudo /usr/local/lib/frostdeploy/fd-run-build --build-kill <fd-user>
+#       best-effort: убить всё, что осталось от СБОРКИ под этим
+#       пользователем. Exit 0 и когда убивать нечего (это успех, а не
+#       отказ: цель — «ничего от сборки не осталось», а не «что-то убили»).
+#       Вызывается пайплайном на отмене деплоя (task П2, закрывает ROADMAP
+#       §3.10): раннер сборки кормит скрипт через stdin (без -tt), поэтому
+#       обрыв локального ssh-клиента не шлёт HUP удалённой группе — сборка
+#       иначе могла бы молча жечь CPU на чужом сервере минутами после того,
+#       как панель уже показала «Деплой отменён». Sudoers-грант на сам
+#       хелпер уже есть (без спецификации аргументов), новая строка не
+#       нужна.
+#
+#       НЕ голый `pkill -u <fd-user>` (было в первой версии, ушло по
+#       ревью — F1, CRITICAL): build-юзер и runtime-юзер ОДИН И ТОТ ЖЕ
+#       аккаунт (docs/build-isolation.md §1 — юнит сайта работает от
+#       `User=fd-<project>`), а `Restart=on-failure` НЕ перезапускает юнит
+#       после чистого SIGTERM-выхода. Голый pkill убивал бы живой сайт
+#       вместе с отменённой сборкой.
+#
+#       Дискриминатор — cgroup, но КОНКРЕТНЫЙ ЮНИТ, а не слайс (QA F-3,
+#       2026-08-28). Первая версия защищала всё, что сидит под
+#       `system.slice`, исходя из того, что сборка живёт в session-scope.
+#       Это верно ровно тогда, когда панель ходит на ЧУЖОЙ хост по SSH и
+#       sshd заводит сессии под `user.slice/user-<uid>.slice/session-*.scope`.
+#       Когда панель и проект живут на ОДНОМ хосте (локальный executor —
+#       штатная топология), сборка наследует cgroup самой панели
+#       (`/system.slice/frostdeploy.service`) и защищалась вместе с
+#       рантаймом: живой прогон отмены дал
+#         fd-run-build: build-kill fd-…: found=2 killed=0 skipped_unit=2
+#       и сборка спокойно доработала свои две минуты.
+#
+#       Правило теперь такое (порядок важен):
+#         1. cgroup не читается (процесс уже умер) — НЕ защищаем, шлём
+#            SIGTERM: ESRCH безвреден. Так было и остаётся.
+#         2. в пути есть компонент `fd-*.service` — защищаем ВСЕГДА. Юнит
+#            проекта называется именно так (`deriveServiceName` в
+#            server/src/services/service-service.ts), и эта проверка не
+#            зависит ни от чего внешнего — она и есть гарантия F1.
+#         3. известен собственный cgroup (`/proc/self/cgroup` — хелпер
+#            запущен ИЗ ТОГО ЖЕ дерева, что и сборка: юнит панели при
+#            локальном деплое, session-scope при удалённом) и PID сидит в
+#            нём же или в его подгруппе — это сборка, убиваем.
+#         4. любой другой `*.service` — чужой systemd-юнит (рантайм соседа,
+#            демон дистрибутива). Защищаем.
+#         5. всё остальное (`*.scope`, `user.slice`, голый путь) — сборка,
+#            убиваем.
+#         6. собственный cgroup прочитать не удалось — возвращаемся к
+#            прежнему правилу «весь `system.slice` защищён»: сборку в таком
+#            режиме мы не убьём, но и живой сайт не тронем. Деградация
+#            обязана быть в эту сторону.
+#
+set -euo pipefail
+
+# Диапазоны в bash-регексах (USER_RE ниже) сравниваются по коллации локали, а
+# не по кодам символов — под en_US.UTF-8 (дефолт Debian) диапазон вроде
+# [a-z0-9] может не значить того, что написано (тот же урок, что и в
+# fd-backup-config/fd-restore-apply, BKP-F6). Валидация имени пользователя
+# здесь делает ровно то же самое, что и там: проверяет БАЙТЫ, не текст.
+export LC_ALL=C
+
+BASE_DIRS_FILE="/etc/frostdeploy/base-dirs"
+DEFAULT_BASE_DIR="/srv/frostdeploy"
+USER_RE='^fd-[a-z0-9][a-z0-9-]{0,28}$'
+MAX_SCRIPT_BYTES=65536
+# Кадр окружения (--env-stdin): потолки существуют, чтобы битый/враждебный кадр
+# не превратился в бесконечное чтение stdin от root'а.
+MAX_ENV_VARS=256
+MAX_ENV_BYTES=65536
+
+die() { echo "fd-run-build: $1" >&2; exit 1; }
+
+# FD_BUILD_KILL_SANDBOX: test-only escape hatch, scoped to --build-kill ONLY.
+# `pkill -u <name>` cannot signal a process it does not already own regardless
+# of who invokes it (the kernel enforces that, not this script), so letting a
+# non-root test process exercise the verb's argument-parsing/exit-code-
+# normalisation logic grants nothing a real invocation could abuse — and sudo
+# resets the environment before running this file anyway, so the var cannot
+# arrive from the panel (same reasoning as FD_BACKUP_CONFIG_DIR/
+# FD_RESTORE_SANDBOX in the other two helpers).
+#
+# FD_BUILD_ENV_SANDBOX: то же самое для разбора КАДРА ОКРУЖЕНИЯ (--env-stdin,
+# QA F-2). Под ним хелпер разбирает argv и stdin, валидирует имена переменных и
+# ПЕЧАТАЕТ в ${FD_BUILD_ENV_TEST_OUT} тот скрипт, который выполнил бы runuser, —
+# и на этом заканчивается. Он не проверяет пользователя, не трогает дерево
+# проекта, не зовёт runuser и НИЧЕГО НЕ ВЫПОЛНЯЕТ: гейт «сборка не запускается
+# без root» остаётся безусловным, потому что под сэндбоксом сборка не
+# запускается вовсе. Как и у fd-db, сэндбокс ОТКАЗЫВАЕТ root'у: тест-байпас не
+# должен быть способом сделать что-либо от root.
+if [[ -n "${FD_BUILD_ENV_SANDBOX:-}" && ${EUID} -eq 0 ]]; then
+  die "FD_BUILD_ENV_SANDBOX is a test-only bypass and refuses to run as root"
+fi
+if [[ ${EUID} -ne 0 ]]; then
+  if [[ -n "${FD_BUILD_KILL_SANDBOX:-}" && "${1:-}" == "--build-kill" ]]; then
+    :
+  elif [[ -n "${FD_BUILD_ENV_SANDBOX:-}" && "${1:-}" == "--env-stdin" ]]; then
+    :
+  else
+    die "must run as root (via the sudoers whitelist)"
+  fi
+fi
+
+if [[ "${1:-}" == "--build-kill" ]]; then
+  [[ $# -eq 2 ]] || die "usage: fd-run-build --build-kill <fd-user>"
+  BUILD_USER="$2"
+  [[ "${BUILD_USER}" =~ ${USER_RE} ]] \
+    || die "refusing build user '${BUILD_USER}' (expected ^fd-[a-z0-9-]+$)"
+
+  # Test-only overrides — honoured ONLY under FD_BUILD_KILL_SANDBOX (same
+  # non-root gate above), so this cannot change real behaviour: sudo resets
+  # the environment before running this file anyway. They let
+  # scripts/__tests__/build-kill-helper.test.ts exercise the real cgroup
+  # filter deterministically without real fd-<project> processes AND
+  # without ever calling `kill` on an arbitrary real PID (the fabricated
+  # test PIDs could otherwise collide with unrelated live processes on the
+  # runner).
+  PROC_ROOT=/proc
+  PIDS_CMD=""
+  TEST_LOG=""
+  if [[ -n "${FD_BUILD_KILL_SANDBOX:-}" ]]; then
+    PROC_ROOT="${FD_BUILD_KILL_PROC_ROOT:-/proc}"
+    PIDS_CMD="${FD_BUILD_KILL_PIDS_CMD:-}"
+    TEST_LOG="${FD_BUILD_KILL_TEST_LOG:-}"
+  fi
+
+  list_build_kill_pids() {
+    if [[ -n "${PIDS_CMD}" ]]; then
+      eval "${PIDS_CMD}"
+    else
+      pgrep -u "${BUILD_USER}" 2>/dev/null || true
+    fi
+  }
+
+  signal_build_kill_pid() {
+    if [[ -n "${TEST_LOG}" ]]; then
+      echo "$1" >> "${TEST_LOG}"
+    else
+      # SIGTERM, not SIGKILL: give a build script a chance to clean up
+      # (e.g. its own trap-based tmpfile removal). This is best-effort —
+      # nothing downstream depends on the signal actually landing.
+      kill -TERM "$1" 2>/dev/null || true
+    fi
+  }
+
+  # Путь cgroup из файла /proc/<pid>/cgroup.
+  #
+  # v2: одна строка `0::/system.slice/foo.service`.
+  # v1: несколько строк `<hier>:<controllers>:/path`.
+  # Гибрид: обе формы разом, причём v2-строка часто вырождена в `/` — тогда
+  # осмысленный путь только в v1-строках, поэтому «/» за ответ не считается.
+  cgroup_path_of() {
+    local file="$1" line v2="" v1=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      case "${line}" in
+        0::*) v2="${line#0::}" ;;
+        *:*:/*) [[ -n "${v1}" ]] || v1="${line#*:*:}" ;;
+      esac
+    done < "${file}"
+    if [[ -n "${v2}" && "${v2}" != "/" ]]; then
+      printf '%s' "${v2}"
+    else
+      printf '%s' "${v1}"
+    fi
+  }
+
+  # cgroup САМОГО ХЕЛПЕРА. Он запущен из того же дерева, что и сборка: при
+  # локальном деплое это юнит панели, при удалённом — session-scope её ssh.
+  # Пусто = определить не удалось, см. пункт 6 в шапке.
+  OWN_CGROUP=""
+  if [[ -r "${PROC_ROOT}/self/cgroup" ]]; then
+    OWN_CGROUP="$(cgroup_path_of "${PROC_ROOT}/self/cgroup" 2>/dev/null || true)"
+  fi
+
+  # 0 = не трогать этот PID.
+  cgroup_is_protected() {
+    local path="$1"
+    # (2) юнит проекта — всегда и безусловно.
+    case "${path}" in
+      */fd-*.service | */fd-*.service/*) return 0 ;;
+    esac
+    if [[ -z "${OWN_CGROUP}" ]]; then
+      # (6) прежнее, заведомо безопасное правило.
+      case "${path}" in
+        */system.slice | */system.slice/*) return 0 ;;
+      esac
+      return 1
+    fi
+    # (3) наше собственное дерево — это и есть сборка.
+    [[ "${path}" == "${OWN_CGROUP}" || "${path}" == "${OWN_CGROUP}"/* ]] && return 1
+    # (4) чужой systemd-юнит.
+    case "${path}" in
+      *.service | *.service/*) return 0 ;;
+    esac
+    # (5) session-scope и всё прочее.
+    return 1
+  }
+
+  found=0
+  killed=0
+  skipped_unit=0
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] || continue
+    found=$((found + 1))
+    cgroup_file="${PROC_ROOT}/${pid}/cgroup"
+    # (1) Unreadable/gone (process exited between listing and here) is NOT the
+    # protected case — only an EXPLICIT unit match protects a PID. Racing a
+    # dying PID with a stray SIGTERM is harmless (ESRCH, ignored).
+    if [[ -r "${cgroup_file}" ]]; then
+      pid_cgroup="$(cgroup_path_of "${cgroup_file}" 2>/dev/null || true)"
+      # Файл прочитался, но путь не разобрался — это НЕ гонка с умирающим
+      # процессом, а неизвестная нам форма. Защищаем.
+      if [[ -z "${pid_cgroup}" ]] || cgroup_is_protected "${pid_cgroup}"; then
+        skipped_unit=$((skipped_unit + 1))
+        continue
+      fi
+    fi
+    signal_build_kill_pid "${pid}"
+    killed=$((killed + 1))
+  done < <(list_build_kill_pids)
+
+  # Формат строки читают и тесты, и оператор на живом сервере — три счётчика
+  # остаются на своих местах. `own=` дописан хвостом (QA F-3): без него
+  # «killed=0 skipped_unit=2» ничего не объясняет, а с ним видно, из какого
+  # дерева пришёл сам хелпер.
+  echo "fd-run-build: build-kill ${BUILD_USER}: found=${found} killed=${killed} skipped_unit=${skipped_unit} own=${OWN_CGROUP:-?}"
+  exit 0
+fi
+
+# ─── Разрешённые корни проектов ─────────────────────────────────────────────
+allowed_roots=()
+if [[ -f "${BASE_DIRS_FILE}" ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="${line// /}"
+    [[ -n "${line}" && "${line}" == /* ]] && allowed_roots+=("${line%/}")
+  done < "${BASE_DIRS_FILE}"
+fi
+[[ ${#allowed_roots[@]} -gt 0 ]] || allowed_roots=("${DEFAULT_BASE_DIR}")
+
+# realpath -m: символическая ссылка не должна выводить cwd за пределы дерева.
+path_allowed() {
+  local canon root
+  canon="$(realpath -m -- "$1")" || return 1
+  for root in "${allowed_roots[@]}"; do
+    [[ "${canon}" == "${root}" || "${canon}" == "${root}"/* ]] && return 0
+  done
+  return 1
+}
+
+# ─── Разбор argv ────────────────────────────────────────────────────────────
+ENV_STDIN=0
+if [[ "${1:-}" == "--env-stdin" ]]; then ENV_STDIN=1; shift; fi
+
+[[ $# -ge 2 ]] || die "usage: fd-run-build [--env-stdin] <user> <cwd> [VAR=VAL ...]   (script on stdin)"
+BUILD_USER="$1"; shift
+BUILD_CWD="$1"; shift
+
+# ─── Окружение сборки: кадр на stdin ────────────────────────────────────────
+# Читается ДО валидации пользователя и каталога намеренно: под сэндбоксом
+# (FD_BUILD_ENV_SANDBOX) настоящей учётки fd-<project> не существует, а
+# декодер кадра — единственное, что там проверяется. На реальном пути порядок
+# ничего не меняет: stdin читается последовательно, а любой die всё равно
+# случается до запуска чего бы то ни было.
+#
+# `read` в bash на неперематываемом входе читает ПО ОДНОМУ БАЙТУ и не
+# заглатывает лишнего — поэтому хвост stdin (сам скрипт) достаётся ниже
+# обычным `head -c` с той же позиции.
+raw_pairs=()
+if [[ ${ENV_STDIN} -eq 1 ]]; then
+  [[ $# -eq 0 ]] \
+    || die "refusing argv env pairs when the build environment comes on stdin"
+  IFS= read -r frame_header || die "bad env frame: nothing on stdin"
+  [[ "${frame_header}" =~ ^FD-ENV-V1\ ([0-9]{1,3})$ ]] \
+    || die "bad env frame header (expected 'FD-ENV-V1 <count>')"
+  frame_count="${BASH_REMATCH[1]}"
+  [[ "${frame_count}" -le "${MAX_ENV_VARS}" ]] \
+    || die "bad env frame: ${frame_count} variables is more than ${MAX_ENV_VARS}"
+  frame_i=0
+  while [[ ${frame_i} -lt ${frame_count} ]]; do
+    IFS= read -r -d '' frame_pair \
+      || die "bad env frame: truncated after ${frame_i} of ${frame_count} variables"
+    [[ ${#frame_pair} -le ${MAX_ENV_BYTES} ]] \
+      || die "bad env frame: variable ${frame_i} is larger than ${MAX_ENV_BYTES} bytes"
+    raw_pairs+=("${frame_pair}")
+    frame_i=$((frame_i + 1))
+  done
+else
+  raw_pairs=(${@+"$@"})
+fi
+
+if [[ ${ENV_STDIN} -eq 0 && ${EUID} -ne 0 ]]; then
+  # Недостижимо: гейт наверху пускает не-root только с --env-stdin под
+  # сэндбоксом. Стоит здесь как страховка на случай будущей правки гейта.
+  die "must run as root (via the sudoers whitelist)"
+fi
+
+# ─── Проверка пользователя ──────────────────────────────────────────────────
+if [[ -n "${FD_BUILD_ENV_SANDBOX:-}" ]]; then
+  # Сэндбокс: пользователя и каталог не проверяем (их в тестовой среде нет),
+  # gid для прав на файл скрипта не нужен — ничего не выполняется.
+  uid="" ; gid=""
+else
+  [[ "${BUILD_USER}" =~ ${USER_RE} ]] \
+    || die "refusing build user '${BUILD_USER}' (expected ^fd-[a-z0-9-]+$)"
+  id -u "${BUILD_USER}" >/dev/null 2>&1 || die "build user '${BUILD_USER}' does not exist"
+
+  # Имя проверено регэкспом, но uid/gid проверяем ОТДЕЛЬНО через getent: учётка с
+  # подходящим именем всё равно может иметь uid 0, если её создали мимо нас.
+  uid="$(id -u "${BUILD_USER}")"
+  gid="$(id -g "${BUILD_USER}")"
+  [[ "${uid}" != "0" ]] || die "refusing to build as uid 0"
+  [[ "${gid}" != "0" ]] || die "refusing to build with gid 0"
+
+  # ─── Проверка каталога ────────────────────────────────────────────────────
+  path_allowed "${BUILD_CWD}" \
+    || die "cwd ${BUILD_CWD} is outside the allowed project roots (${allowed_roots[*]})"
+  [[ -d "${BUILD_CWD}" ]] || die "cwd ${BUILD_CWD} does not exist"
+fi
+
+# ─── Переменные окружения ───────────────────────────────────────────────────
+# Только то, что передали явно (кадром на stdin или, для старой панели, хвостом
+# argv). Окружение root'а (а через него — окружение панели, откуда пришёл sudo)
+# не наследуется: sudo его и так вычищает, но полагаться на конфигурацию sudo
+# для такого мы не будем.
+env_args=()
+for pair in ${raw_pairs[@]+"${raw_pairs[@]}"}; do
+  [[ "${pair}" == *=* ]] || die "bad env argument '${pair}' (expected VAR=VALUE)"
+  name="${pair%%=*}"
+  [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "bad env variable name '${name}'"
+  # LD_* умеет подменить загрузчик у любого процесса, который сборка запустит.
+  case "${name}" in
+    LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT) die "refusing to set ${name}" ;;
+  esac
+  env_args+=("${pair}")
+done
+
+# ─── runuser ────────────────────────────────────────────────────────────────
+# runuser живёт в /usr/sbin (Debian/Ubuntu), а PATH внутри `env -i` намеренно не
+# содержит sbin — поэтому путь разрешаем ЗДЕСЬ, пока PATH ещё нормальный, и
+# передаём абсолютным. Без этого `env` не находит бинарь и падает с 127, а
+# сборка выглядит как «упавшая» вместо «незапущенной».
+RUNUSER=""
+if [[ -z "${FD_BUILD_ENV_SANDBOX:-}" ]]; then
+RUNUSER="$(command -v runuser || true)"
+[[ -x "${RUNUSER}" ]] || RUNUSER=/usr/sbin/runuser
+[[ -x "${RUNUSER}" ]] || die "runuser не найден — понизить привилегии сборки нечем"
+
+# ─── Доступ ГЛАЗАМИ СБОРЩИКА ────────────────────────────────────────────────
+#
+# Проверки выше сделаны от root, а root проходит куда угодно — они не доказывают
+# ничего о том, что увидит fd-<project>. Между тем весь класс отказов изоляции
+# сборки именно такой: каталог существует, но сборщику в него нельзя.
+#
+# Три случая, каждый из которых уже случался на живом сервере (docs/build-isolation.md):
+#
+#   * родители каталога релиза 0750 frostdeploy:frostdeploy (UMask=0027 у
+#     панели) — сборка падала на `cd`:
+#       cd: /srv/frostdeploy/<project>/releases/<ts>: Permission denied
+#   * shared/ 0750 frostdeploy:frostdeploy, а кэш пакетного менеджера живёт
+#     именно там (XDG_CACHE_HOME=<shared>/.cache) — npm печатал
+#       npm error code EACCES
+#       npm error syscall stat .../shared/.cache/npm/_cacache/...
+#     и советовал чинить «root-owned files», к делу не относящиеся;
+#   * каталог релиза не был передан вовсе — сборка молча писала бы туда, куда
+#     не должна.
+#
+# Диагноз из недр npm стоил часов. Поэтому обрыв доступа называется здесь, до
+# запуска чего бы то ни было, и словами про то, ЧТО чинить.
+as_build_user() {
+  # shellcheck disable=SC2016  # $1/$2 обязаны остаться неразвёрнутыми: их
+  # подставляет ВНУТРЕННИЙ bash из аргументов после `_`. Раскрой их здесь —
+  # и проверяемый путь уехал бы в команду вызывающей стороны, а не в аргумент.
+  "${RUNUSER}" -u "${BUILD_USER}" -- /bin/bash -c 'test "$1" "$2"' _ "$1" "$2"
+}
+
+as_build_user -x "${BUILD_CWD}" || die "\
+каталог сборки ${BUILD_CWD} недоступен пользователю ${BUILD_USER}: в него нельзя войти.
+Чтобы войти в каталог, нужен +x на КАЖДОМ каталоге по пути — одного владения
+самим каталогом мало. Это делает 'fd-create-user --build-own', проверь права на
+родителях (ls -ld на каждом уровне)."
+as_build_user -w "${BUILD_CWD}" || die "\
+каталог сборки ${BUILD_CWD} не доступен на запись пользователю ${BUILD_USER}.
+Сборка создаёт в нём node_modules/.venv/вывод. Владение каталогом релиза на
+время сборки передаёт 'fd-create-user --build-own <user> <releaseDir>'."
+
+# Кэш пакетных менеджеров лежит вне каталога релиза (в shared/ проекта), и
+# владение туда НЕ передаётся — доступ даёт группа проекта. Проверяем ближайшего
+# существующего предка: самого каталога кэша может ещё не быть, его создаёт
+# первая же сборка, и создать его она должна суметь.
+cache_root=""
+for pair in ${env_args[@]+"${env_args[@]}"}; do
+  case "${pair}" in XDG_CACHE_HOME=*) cache_root="${pair#*=}" ;; esac
+done
+if [[ -n "${cache_root}" && "${cache_root}" == /* ]]; then
+  probe="${cache_root}"
+  while [[ ! -e "${probe}" && "${probe}" == */?* ]]; do probe="$(dirname -- "${probe}")"; done
+  as_build_user -w "${probe}" || die "\
+кэш пакетного менеджера ${cache_root} недоступен пользователю ${BUILD_USER} на запись
+(ближайший существующий каталог: ${probe}).
+Кэш лежит в shared/ проекта, потому что HOME сборки read-only. Доступ туда даёт
+'fd-create-user --grant <user> <baseDir> <sharedDir>', и он обязан быть вызван ДО
+первой команды сборки, а не на шаге restart."
+fi
+fi  # /FD_BUILD_ENV_SANDBOX: runuser и проверки доступа — только на реальном пути
+
+# ─── Скрипт со stdin ────────────────────────────────────────────────────────
+# Через stdin, а не аргументом: команда сборки задаётся конфигом проекта и не
+# должна попадать ни в argv (виден в ps любому пользователю хоста), ни в
+# аргументы sudo (попадают в журнал).
+BODY="$(mktemp /tmp/fd-build.XXXXXX)"
+SCRIPT="$(mktemp /tmp/fd-build.XXXXXX)"
+trap 'rm -f "${BODY}" "${SCRIPT}"' EXIT
+head -c "$((MAX_SCRIPT_BYTES + 1))" > "${BODY}"
+[[ -s "${BODY}" ]] || die "empty build script on stdin"
+[[ "$(wc -c < "${BODY}")" -le "${MAX_SCRIPT_BYTES}" ]] \
+  || die "build script larger than ${MAX_SCRIPT_BYTES} bytes"
+
+# cd вписывается в сам файл: runuser не меняет каталог, а передавать путь через
+# `bash -c` значило бы клеить строку с путём — лишний способ ошибиться в
+# экранировании. printf %q берёт это на себя один раз, здесь.
+# HOME выставляется ВНУТРИ скрипта, а не только через `env -i`.
+#
+# runuser затирает HOME значением из базы пользователей — для fd-<project> это
+# /home/fd-<project>, которого не существует: учётка заводится с
+# --no-create-home. Проверено: `env -i HOME=/tmp/x runuser -u fd-… -- bash -c
+# 'echo $HOME'` печатает /home/fd-…. То есть HOME, который мы передавали в env,
+# не действовал НИ РАЗУ, с первой изолированной сборки.
+#
+# Ломалось это не на нашем коде, а внутри чужих инструментов, которые пишут в
+# домашний каталог, — и потому выглядело необъяснимо:
+#
+#   EACCES: permission denied, mkdir '/home/fd-astro-starter/.config/astro'
+#   at @astrojs/telemetry/dist/config.js
+#
+# Скрипт выполняется уже ПОСЛЕ runuser, поэтому export здесь — последнее слово.
+# Значение берём из переданных переменных, если панель задала своё (она указывает
+# место в shared/, чтобы кэш переживал деплой), иначе каталог сборки.
+build_home="${BUILD_CWD}"
+for a in ${env_args[@]+"${env_args[@]}"}; do
+  [[ "${a}" == HOME=* ]] && build_home="${a#HOME=}"
+done
+
+# Переменные окружения тоже уезжают ВНУТРЬ файла скрипта, а не в argv `env`
+# (QA F-2, вторая половина). Файл читает только сборщик (0640 root:fd-<project>,
+# ниже), а argv любого процесса на хосте видна каждому через `ps` — и именно так
+# значение переменной, помеченной «в сборку», висело бы на виду всю сборку.
+# printf %q печатает значение в форме, которую bash разбирает обратно байт в
+# байт (включая переносы строк, кавычки и не-ASCII), — тот же приём, что уже
+# использован здесь для HOME и cwd.
+{
+  for a in ${env_args[@]+"${env_args[@]}"}; do
+    printf 'export %s=%q\n' "${a%%=*}" "${a#*=}"
+  done
+  printf 'export HOME=%q\n' "${build_home}"
+  printf 'mkdir -p %q 2>/dev/null || true\n' "${build_home}"
+  printf 'cd %q || exit 1\n' "${BUILD_CWD}"
+  cat "${BODY}"
+} > "${SCRIPT}"
+
+if [[ -n "${FD_BUILD_ENV_SANDBOX:-}" ]]; then
+  # Тестовый путь и его конец: ничего не выполняется и ничьи привилегии не
+  # понижаются — наружу отдаётся ровно тот скрипт, который выполнил бы runuser.
+  [[ -n "${FD_BUILD_ENV_TEST_OUT:-}" ]] || die "FD_BUILD_ENV_TEST_OUT is required under the sandbox"
+  cat "${SCRIPT}" > "${FD_BUILD_ENV_TEST_OUT}"
+  exit 0
+fi
+
+# 0640 root:fd-<project>: файл читает сборочный пользователь по ГРУППЕ, и
+# больше никто. Раньше здесь стояло 0644 — тогда в файле была только команда
+# сборки; теперь в нём ещё и значения переменных, и «читать всем» для них
+# означало бы поменять одну утечку на другую. Удаляется он всё равно трапом:
+# ни команда сборки, ни её окружение не должны оставаться в /tmp.
+chown "0:${gid}" "${SCRIPT}" \
+  || die "не удалось передать группу ${BUILD_USER} временному скрипту сборки"
+chmod 0640 "${SCRIPT}"
+
+# runuser, а не su: не поднимает PAM-сессию и не тянет профиль пользователя.
+# `env -i` отсекает окружение root'а целиком — sudo его и так вычищает, но
+# полагаться на конфигурацию sudo в таком месте не стоит.
+#
+# НЕ exec: EXIT-трап должен сработать и убрать временный скрипт.
+#
+# В argv `env` остаются только PATH/HOME/LANG — три заведомо неинтересных
+# значения. Всё, что пришло от панели, уже внутри файла скрипта.
+#
+# RUNUSER разрешён выше, до проверок доступа: они делаются тем же runuser'ом.
+
+set +e
+env -i \
+  PATH="/usr/local/bin:/usr/bin:/bin" \
+  HOME="${BUILD_CWD}" \
+  LANG="${LANG:-C.UTF-8}" \
+  "${RUNUSER}" -u "${BUILD_USER}" -- /bin/bash "${SCRIPT}"
+rc=$?
+set -e
+exit "${rc}"

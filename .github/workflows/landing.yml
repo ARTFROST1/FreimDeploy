@@ -1,0 +1,149 @@
+name: landing
+
+# Build the Astro site and the panel demo, then hand the output to GitHub Pages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'landing/**'
+      - 'ui/**'
+      - 'packages/**'
+      - '.github/workflows/landing.yml'
+  schedule:
+    # 04:20 UTC — после ночных релизов, до рабочего дня владельца.
+    - cron: '20 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Публикуется всегда «последнее состояние main»: очередь из трёх сборок
+  # подряд бессмысленна, отменяем предыдущую.
+  group: landing-pages
+  cancel-in-progress: true
+
+jobs:
+  # ── СБОРКА ────────────────────────────────────────────────────────────────
+  # Здесь выполняется недоверенный код. Секрета публикации в этом job нет.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # checkout по умолчанию оставляет токен в .git/config, доступный
+          # любому следующему шагу — а следующие шаги ставят зависимости.
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.4'
+
+      # Панель (`ui/`) живёт в pnpm-workspace монорепы: витринная сборка демо
+      # собирается именно ею. Лендинг — отдельный npm-проект со своим
+      # package-lock.json, поэтому у него своя установка.
+      - name: Install monorepo deps (for the demo build)
+        run: pnpm install --frozen-lockfile
+
+      - name: Install landing deps
+        working-directory: landing/site
+        run: npm ci
+
+      # Цифры репозитория (последний релиз, дата, темп, звёзды) запекаются в
+      # HTML. Встроенного GITHUB_TOKEN достаточно и он read-only: без него
+      # анонимный лимит API — 60 запросов в час на весь раннер.
+      - name: Refresh GitHub stats
+        working-directory: landing/site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run stats:github
+
+      # Счётчик Яндекс Метрики. Это ПЕРЕМЕННАЯ репозитория (`vars`), а не
+      # секрет: номер счётчика виден в исходном коде любой страницы, прятать
+      # его не от кого, а секретом он мешал бы — секреты не отдаются форкам и
+      # не читаются в логах, когда надо понять, почему аналитики нет.
+      #
+      # Переменная не задана — сайт собирается БЕЗ счётчика и без единого
+      # запроса к Яндексу (`src/lib/analytics.ts` делает обвязку no-op).
+      # Поэтому здесь предупреждение, а не отказ: публикация сайта не должна
+      # ждать, пока заведут аналитику. Но и молчать нельзя — иначе «Метрику
+      # включили» и месяц смотрят в пустой отчёт.
+      # Все четыре — ПЕРЕМЕННЫЕ, не секреты, и это осознанно: номер счётчика,
+      # коды подтверждения вебмастеров и ключ IndexNow по построению публичны
+      # (первые три видны в HTML любой страницы, четвёртый протокол требует
+      # отдавать открытым файлом). Секретом они только мешали бы: маскирование
+      # в логах прячет ровно то значение, которое смотришь, когда выясняешь,
+      # почему подтверждение не проходит.
+      #
+      # `npm run build` тянет за собой postbuild — пинг IndexNow. Он уходит ДО
+      # публикации, и это нормально: краулер приходит минутами позже, а
+      # выкладка занимает десяток секунд. Единственный случай, когда порядок
+      # важен, — самый первый прогон с новым ключом: файла ключа ещё нет в
+      # сети, и Яндекс отвечает отказом. Следующий прогон проходит.
+      - name: Build site
+        working-directory: landing/site
+        env:
+          PUBLIC_YANDEX_METRIKA_ID: ${{ vars.PUBLIC_YANDEX_METRIKA_ID }}
+          PUBLIC_METRIKA_CONSENT_GATE: ${{ vars.PUBLIC_METRIKA_CONSENT_GATE }}
+          PUBLIC_YANDEX_VERIFICATION: ${{ vars.PUBLIC_YANDEX_VERIFICATION }}
+          PUBLIC_GOOGLE_SITE_VERIFICATION: ${{ vars.PUBLIC_GOOGLE_SITE_VERIFICATION }}
+          INDEXNOW_KEY: ${{ vars.INDEXNOW_KEY }}
+        run: |
+          if [ -z "${PUBLIC_YANDEX_METRIKA_ID}" ]; then
+            echo "::warning::PUBLIC_YANDEX_METRIKA_ID не задан — сайт публикуется без аналитики (Settings → Secrets and variables → Actions → Variables)"
+          fi
+          npm run build
+
+      - name: Build live demo
+        working-directory: landing/site
+        run: npm run build:demo
+
+      # Дешёвый шлюз перед публикацией: маршруты собрались, у каждого есть
+      # title/canonical/lang, служебные страницы несут noindex.
+      # Переменные те же, что у сборки, и это не копипаста: smoke сверяет
+      # «переменная задана ⇄ счётчик в разметке» — без них он увидел бы
+      # счётчик при пустой переменной и упал бы на ровном месте.
+      # Ключ IndexNow нужен и здесь: smoke сверяет ЗАЯВЛЕННОЕ с СОБРАННЫМ —
+      # файл ключа обязан лежать в сборке, раз ключ задан. Без переменной шаг
+      # молча пропускал проверку и писал в отчёт «IndexNow выключен», хотя он
+      # включён.
+      - name: Smoke
+        working-directory: landing/site
+        env:
+          PUBLIC_YANDEX_METRIKA_ID: ${{ vars.PUBLIC_YANDEX_METRIKA_ID }}
+          INDEXNOW_KEY: ${{ vars.INDEXNOW_KEY }}
+        run: npm run test:smoke
+
+      - name: Validate Pages artifact
+        run: |
+          set -euo pipefail
+          site=landing/site/dist
+          for file in index.html en/index.html docs/index.html en/docs/index.html demo/index.html; do
+            test -f "$site/$file"
+          done
+          if [ -n "$(find "$site" \( -type l -o -name .git \) -print -quit)" ]; then
+            echo "::error::Pages artifact contains symbolic links or repository metadata."
+            exit 1
+          fi
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: landing/site/dist
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

@@ -45,5 +45,4 @@ then over HTTPS on the user's own domain.
 - Not supported: RHEL-family distributions, Alpine, Arch, arm64.
 - Deploys Next.js, Astro, Nuxt, SvelteKit, Remix, Python services and static sites; frameworks are
   autodetected.
-- The application source code is private; this repository distributes the installer and signed
-  release builds.
+- Source code is available under the MIT license. Official release builds are signed.

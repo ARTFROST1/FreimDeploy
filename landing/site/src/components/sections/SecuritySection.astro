@@ -1,0 +1,282 @@
+---
+/**
+ * SecuritySection — разворот про защиту: схема вложенных слоёв слева, шесть
+ * фактов справа.
+ *
+ * Почему отдельный компонент, а не вариант готового: секция показывает ДВА
+ * разных представления одних и тех же гарантий. Слева — метафора («защита
+ * идёт слоями, снаружи внутрь»), справа — перечисление. Ни одна секция
+ * каталога §9 не рендерит две несвязанные структуры данных рядом, а склеивать
+ * их в одну коллекцию нельзя: слоёв ровно четыре, потому что такова
+ * архитектура продукта, а фактов шесть, и они могут пополняться.
+ *
+ * Слои поэтому — фиксированные именованные ключи синглтона `sections.security`
+ * (см. доккоммент схемы), факты — коллекция `security`.
+ *
+ * В прототипе v9 рамки слоёв проявлялись по очереди снаружи внутрь. Это не
+ * украшение: последовательность и есть смысл схемы, поэтому анимация
+ * рассказывает её, а при `prefers-reduced-motion` схема просто видна целиком.
+ */
+import { getCollection, getEntry } from 'astro:content';
+import { inFileOrder } from '../../lib/collections';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry, tList } from '../../lib/i18n-content';
+
+interface Props {
+  /** `id` секции для якоря. */
+  id?: string;
+  /** Снять верхний отступ — блоки лендинга идут вплотную. */
+  tightTop?: boolean;
+}
+const { id = 'security', tightTop = false } = Astro.props;
+
+const locale = localeFrom(Astro.currentLocale);
+const FACTS = await tList(locale, 'security');
+const T = (await tEntry(locale, 'sections')).security;
+
+/** Слои снаружи внутрь. Порядок задан архитектурой, а не сортировкой. */
+const L = ui(locale);
+const LAYERS = [
+  { key: 'server', label: L.securityLayers.server, value: T.layers.server },
+  { key: 'panel', label: L.securityLayers.panel, value: T.layers.panel },
+  { key: 'secrets', label: L.securityLayers.secrets, value: T.layers.secrets },
+  { key: 'site', label: L.securityLayers.site, value: T.layers.site },
+] as const;
+
+/** Иконка приходит SVG-путём 24×24; тот же тест, что в FeaturesSection. */
+const isPath = (icon: string) => /^[Mm][\s\d.,-]/.test(icon);
+---
+
+<section class:list={['section', tightTop && 'section--tight-top']} id={id}>
+  <div class="container-page">
+    <div class="section-head" data-reveal>
+      <h2 class="t-h2" data-cms="sections::security.title">{T.title}</h2>
+      <p class="t-lead mt-6" data-cms="sections::security.body">{T.body}</p>
+    </div>
+
+    <div class="sec-grid">
+      <!-- Схема слоёв. role="img" с общей подписью: по отдельности вложенные
+           рамки ничего не значат, читателю экрана нужен весь смысл разом. -->
+      <div
+        class="sec-layers"
+        data-layers
+        data-reveal
+        role="img"
+        aria-label={L.securityDiagramLabel(LAYERS.map((l) => `${l.label} — ${l.value}`).join('; '))}
+      >
+        {
+          /* reduceRight, а не reduce: строим изнутри наружу, чтобы САМЫЙ ПЕРВЫЙ
+             слой («Сервер») оказался внешней рамкой. С обычным reduce вложение
+             получается наизнанку — сайт клиента снаружи, сервер внутри, то есть
+             схема утверждает ровно обратное тому, что написано в тексте. */
+          LAYERS.reduceRight(
+            (inner, layer, i) => (
+              <div class:list={['sec-layer', i === LAYERS.length - 1 && 'sec-layer--core']}>
+                <span class="sec-layer__key">{layer.label}</span>
+                <span class="sec-layer__val" data-cms={`sections::security.layers.${layer.key}`}>
+                  {layer.value}
+                </span>
+                {inner && <div class="sec-layer__in">{inner}</div>}
+              </div>
+            ),
+            null as unknown as astroHTML.JSX.Element,
+          )
+        }
+      </div>
+
+      <ul class="sec-list" data-reveal style="transition-delay: 80ms">
+        {
+          FACTS.map((fact) => (
+            <li class="sec-item">
+              <span class="sec-ic" aria-hidden="true">
+                {isPath(fact.icon) ? (
+                  <svg viewBox="0 0 24 24" width="19" height="19">
+                    <path d={fact.icon} />
+                  </svg>
+                ) : (
+                  <span class="text-lg">{fact.icon}</span>
+                )}
+              </span>
+              <b class="sec-item__t" data-cms={`security:${fact.id}:title`}>
+                {fact.title}
+              </b>
+              <p class="sec-item__d" data-cms={`security:${fact.id}:description`}>
+                {fact.description}
+              </p>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </div>
+</section>
+
+<style>
+  .sec-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: clamp(2.5rem, 5vw, 5.5rem);
+    align-items: center;
+    margin-top: clamp(2.5rem, 4.5vw, 4rem);
+  }
+  @media (min-width: 1024px) {
+    .sec-grid {
+      grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+    }
+  }
+
+  /* ── Схема: рамка в рамке ── */
+  .sec-layer {
+    padding: 18px 18px 0;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-lg);
+    background: var(--color-surface);
+    transition: border-color 0.7s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .sec-layer[data-on] {
+    border-color: var(--color-line-strong);
+  }
+  .sec-layer__in {
+    margin-top: 16px;
+  }
+  .sec-layer--core {
+    margin: 16px 0 18px;
+    padding: 16px 18px;
+    border-color: var(--color-line-strong);
+    border-radius: var(--radius-md);
+    background: var(--color-plate);
+  }
+  .sec-layer__key {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+  }
+  .sec-layer__val {
+    display: block;
+    margin-top: 5px;
+    font-weight: 700;
+    font-size: 1rem;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+
+  /* ── Факты ── */
+  .sec-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .sec-item {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 4px 18px;
+    padding-block: 21px;
+    border-top: 1px solid var(--color-line);
+    align-items: start;
+  }
+  .sec-item:first-child {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .sec-ic {
+    grid-row: span 2;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--color-line);
+    background: var(--color-surface);
+    color: var(--color-ink);
+  }
+  .sec-ic svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .sec-item__t {
+    align-self: center;
+    font-weight: 700;
+    font-size: 1.0625rem;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+  .sec-item__d {
+    grid-column: 2;
+    margin: 0;
+    font-size: 0.9375rem;
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+</style>
+
+<script>
+  /**
+   * Рамки проявляются снаружи внутрь. Последовательность — это и есть смысл
+   * схемы, поэтому анимация ей подчинена, а не наоборот.
+   *
+   * `prefers-reduced-motion` — все рамки сразу, наблюдатель не создаётся.
+   * SPA — инициализация на `astro:page-load`, снос таймеров на
+   * `astro:before-swap` (иначе таймер уходящей страницы дописывает атрибут
+   * узлу, которого уже нет в документе).
+   */
+  declare global {
+    interface Window {
+      __secLayersInit?: boolean;
+    }
+  }
+
+  if (!window.__secLayersInit) {
+    window.__secLayersInit = true;
+
+    let cleanups: Array<() => void> = [];
+
+    const init = () => {
+      cleanups.forEach((fn) => fn());
+      cleanups = [];
+
+      const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      document.querySelectorAll<HTMLElement>('[data-layers]').forEach((box) => {
+        const layers = [...box.querySelectorAll<HTMLElement>('.sec-layer')];
+        if (reduce) {
+          layers.forEach((l) => l.setAttribute('data-on', ''));
+          return;
+        }
+
+        const timers: number[] = [];
+        const io = new IntersectionObserver(
+          ([entry], obs) => {
+            if (!entry.isIntersecting) return;
+            obs.disconnect();
+            layers.forEach((l, i) => {
+              timers.push(window.setTimeout(() => l.setAttribute('data-on', ''), 250 + i * 220));
+            });
+          },
+          { threshold: 0.25 },
+        );
+        io.observe(box);
+
+        cleanups.push(() => {
+          io.disconnect();
+          timers.forEach(clearTimeout);
+        });
+      });
+    };
+
+    document.addEventListener('astro:page-load', init);
+    document.addEventListener('astro:before-swap', () => {
+      cleanups.forEach((fn) => fn());
+      cleanups = [];
+    });
+    if (document.readyState !== 'loading') init();
+    else document.addEventListener('DOMContentLoaded', init);
+  }
+</script>

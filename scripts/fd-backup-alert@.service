@@ -1,0 +1,43 @@
+# ЖИВОЙ ФАЙЛ. OnFailure-хук для fd-backup@%i.service.
+# Пара к scripts/fd-backup@.service; scripts/dist/fd-backup-alert@.service —
+# симлинк на этот файл (см. шапку сервиса).
+#
+# Этап 3 умеет ровно одно: оставить в journal запись уровня err с тегом,
+# по которому её найдёт и человек, и панель.
+#
+# РЕШЕНИЕ ЭТАПА 6 (задача 3, docs/superpowers/plans/
+# 2026-08-15-backups-stage6-verification.md): ExecStart НЕ меняется и
+# транспорт наружу с ЧУЖОГО сервера сюда не добавляется — этот сервис
+# по-прежнему только journal. Причина не «руки не дошли», а осознанный выбор
+# по спеке §2 принцип 3 (алерт на ТИШИНУ важнее алерта на ошибку — GitLab
+# 2017, письмо об ошибке ушло и потерялось в чужом DMARC, никто не заметил):
+# настоящий алерт о провале бэкапа теперь генерит ПАНЕЛЬ, детектя отсутствие
+# свежего успешного `backup_runs` (evaluateBackupHealth →
+# server/src/services/backup-health.ts) и отправляя webhook
+# (server/src/services/backup-notify.ts, sendAlertWebhook) с ЕЁ СВОЕГО
+# хоста — а не пытаясь протащить транспорт (SMTP/Telegram креды) на КАЖДЫЙ
+# клиентский сервер, где живёт этот юнит. Плюс: детектор тишины срабатывает,
+# даже если fd-backup@ вообще перестал СТАРТОВАТЬ (systemd timer сломан,
+# сервер недоступен) — случай, который OnFailure= в принципе не может
+# поймать, потому что тогда сервис ни разу не запустился и не упал.
+# journal здесь остаётся полезным для ручной диагностики НА месте (`journalctl
+# -u fd-backup@%i`), просто не единственным и не первым сигналом наружу.
+[Unit]
+Description=FrostDeploy backup failure alert (%i)
+
+[Service]
+Type=oneshot
+User=fd-backup
+Group=fd-backup
+ExecStart=/usr/bin/logger -t fd-backup-alert -p daemon.err "fd-backup@%i FAILED: journalctl -u fd-backup@%i -n 100, /var/lib/frostdeploy-backup/last-%i.json"
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fd-backup-alert

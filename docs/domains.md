@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # Domains and HTTPS
 
 A project answers on **two kinds of address**, and they coexist — one never replaces the other.

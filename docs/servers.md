@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # Adding servers
 
 The panel is not limited to the machine it runs on. One panel manages any number of servers over SSH,

@@ -1,0 +1,716 @@
+#!/usr/bin/env bash
+# frostdeploy — control CLI for a tarball-based install.
+set -euo pipefail
+
+INSTALL_DIR="/opt/frostdeploy"
+RELEASES_DIR="${INSTALL_DIR}/releases"
+ENV_FILE="${INSTALL_DIR}/.env"
+DATA_DIR="/var/lib/frostdeploy"
+PORTAL_DATA_DIR="/var/lib/frostdeploy-portal"
+PORTAL_ENV_FILE="${PORTAL_DATA_DIR}/portal.env"
+# Адрес dist-репозитория, откуда установщик и CLI тянут релизы.
+#
+# НЕСИММЕТРИЧНОСТЬ, которую нельзя «причесать». Репозиторий переименован
+# ARTFROST1/FrostDeploy → ARTFROST1/FreimDeploy. Новое имя получают только
+# НОВЫЕ установки — те, что поставятся этим файлом. На живых машинах парка в
+# /usr/local/bin/frostdeploy зашито СТАРОЕ имя, и поправить его задним числом
+# нечем: этот файл лежит на чужом диске, а не в нашем репозитории. Обновляются
+# такие машины исключительно благодаря редиректу GitHub со старого имени на
+# числовой id репозитория (проверено живьём: releases/latest, скачивание
+# тарбола и подписи через редирект работают).
+#
+# ОТСЮДА ЖЕЛЕЗНОЕ ПРАВИЛО: репозиторий с именем `FrostDeploy` под аккаунтом
+# ARTFROST1 создавать НЕЛЬЗЯ НИКОГДА. Новый репозиторий со старым именем
+# мгновенно убивает редирект — и весь парк разом теряет `frostdeploy update`,
+# молча и без способа починить удалённо. Старое имя не «освободилось»: оно
+# занято навсегда, просто занято редиректом.
+DIST_REPO="ARTFROST1/FreimDeploy"
+SERVICE="frostdeploy"
+PORTAL_SERVICE="fd-portal"
+FD_UNIX_USER="frostdeploy"
+FD_PORT=9000
+PORTAL_PORT=9100
+KEEP_RELEASES=3
+SRV_DIR="/srv/frostdeploy"
+SUDOERS_FILE="/etc/sudoers.d/frostdeploy"
+ETC_DIR="/etc/frostdeploy"
+# Root-хелперы (fd-install-unit, fd-create-user, fd-run-build, fd-db,
+# fd-backup*, fd-restore-apply) и вендоренные restic/sqlite3. Ставит их
+# scripts/harden-host.sh; сносить их обязан uninstall — см. PLT-F20.
+HELPER_DIR="/usr/local/lib/frostdeploy"
+# Съёмщик превью (ROADMAP §3.12). Браузер в тарбол не едет — его качает
+# отдельная команда владельца, — но всё, что она положила, обязан убрать снос:
+# 280 МБ бинарника, unix-аккаунт и каталоги обмена. Урок PLT-F17/PLT-F20:
+# «полностью удалён» перестаёт быть правдой ровно из-за таких хвостов, а
+# осиротевший аккаунт потом роняет следующую установку.
+SCREENSHOT_USER="fd-screenshot"
+SCREENSHOT_BROWSER_DIR="/var/lib/frostdeploy/chrome"
+SCREENSHOT_JOB_DIR="/var/lib/frostdeploy/screenshots"
+SCREENSHOT_SETUP_BIN="/usr/local/bin/fd-screenshot-setup"
+SCREENSHOT_APPARMOR="/etc/apparmor.d/frostdeploy-chrome-headless-shell"
+# `fd-mtls` — четвёртый и последний файл, который платформа кладёт в
+# /usr/local/bin (его ставит harden-host.sh, рядом с fd-screenshot-setup).
+# Снос убирал три из четырёх, а этот переживал даже `--purge` — тот же класс,
+# что PLT-F20 (починка убрала lib/, но забыла bin/). Не эскалация — sudoers
+# уходит вместе с остальным, — но «полностью удалён» переставало быть правдой,
+# а застрявшая копия старой версии способна пережить установку новой.
+MTLS_BIN="/usr/local/bin/fd-mtls"
+# Юнит самообновления панели (спека 2026-09-07). Ставит harden-host.sh на
+# хосте панели; сносить обязан uninstall — иначе «полностью удалён» врёт
+# (урок PLT-F20), а юнит с ExecStart на снесённый CLI остаётся в systemd.
+SELFUPDATE_UNIT="fd-selfupdate.service"
+CADDY_OVERRIDE="/etc/systemd/system/caddy.service.d/override.conf"
+CADDY_OVERRIDE_DIR="/etc/systemd/system/caddy.service.d"
+
+usage() {
+  cat <<'EOF'
+frostdeploy — manage this Freim Deploy install
+
+  frostdeploy status              systemctl status of the panel
+  frostdeploy logs                follow the panel logs (journalctl -f)
+  frostdeploy restart             restart the panel (and portal if installed)
+  frostdeploy update               download latest release, switch, restart; auto-rollback on failed healthcheck
+  frostdeploy rollback            switch back to the previous release and restart
+  frostdeploy reset-password [pw] [user]
+                                   set a password (prompts if pw omitted). Defaults to
+                                   the `owner` account — the one the panel creates
+                                   for its owner. The login form requires the
+                                   name explicitly (an empty field used to mean
+                                   this account; that is gone).
+  frostdeploy reencrypt [--dry-run]
+                                   re-seal stored secrets under the current
+                                   ENCRYPTION_KEY. To rotate: put the new key in
+                                   ENCRYPTION_KEY, the old one in
+                                   ENCRYPTION_KEY_OLD, run this, then drop
+                                   ENCRYPTION_KEY_OLD. Safe to interrupt and re-run.
+  frostdeploy snapshot --out <dir> [--database-path P] [--portal-dir P]
+                                   [--mtls-dir P] [--no-mtls]
+                                   consistent snapshot of the platform layer
+                                   (data.db, portal.db paired with portal.env,
+                                   panel .env, mTLS, portal uploads) into --out,
+                                   with a manifest. Works with the panel
+                                   stopped -- it never opens data.db itself.
+  frostdeploy reclaim-releases [--dry-run]
+                                   вернуть панели каталоги релизов, оставшиеся
+                                   во владении сборщика после неудачных деплоев.
+                                   Без этого панель не может их удалить и старые
+                                   релизы копятся на диске. Разовая уборка —
+                                   новые такие каталоги больше не появляются.
+  frostdeploy uninstall [--purge] [--yes]
+                                   remove the program; keeps data + secrets so
+                                   a reinstall can resume unless --purge (full
+                                   wipe, incl. data). Asks for confirmation
+                                   unless --yes.
+EOF
+}
+
+need_root() { [[ $(id -u) -eq 0 ]] || { echo "Run as root (sudo)." >&2; exit 1; }; }
+
+# ─── Подпись релиза (аудит C-5) ─────────────────────────────────────────────
+# Тарбол распаковывается КАК ROOT. Без проверки подписи тот, кто может записать
+# один release-asset, получает root на каждом сервере при следующем update —
+# молча, потому что подменённый архив ничем не отличается от настоящего.
+#
+# Публичный ключ не секрет: он нужен, чтобы отличить наш артефакт от чужого.
+# Приватная половина живёт только в секретах CI (FD_SIGNING_KEY) и отделена от
+# DIST_PUSH_TOKEN — утёкшего push-токена уже недостаточно, чтобы отравить парк.
+#
+# KEEP IN SYNC со scripts/dist/install.sh: оба скрипта распространяются отдельно
+# (install.sh идёт через curl | bash), общий файл им подключить неоткуда.
+read -r -d '' FD_RELEASE_PUBKEY <<'PUBKEY' || true
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAH7ZmEJxyrsoTPoWG+4wLKkf6nwGiwoZWomiJcdY6jOo=
+-----END PUBLIC KEY-----
+PUBKEY
+
+# verify_release <tarball> <sig> — падает, если подпись не сходится.
+# Вызывать ДО tar: после распаковки чужой код уже на диске, а prepare-host.sh
+# запускается из этого самого дерева от root.
+verify_release() {
+  local tgz="$1" sig="$2" pub
+  command -v openssl >/dev/null 2>&1 \
+    || { echo "openssl не найден — проверить подпись релиза нечем" >&2; exit 1; }
+  [[ -s "${sig}" ]] \
+    || { echo "у релиза нет файла подписи (.sig) — обновление ОСТАНОВЛЕНО" >&2; exit 1; }
+  pub="$(mktemp)"
+  printf '%s\n' "${FD_RELEASE_PUBKEY}" > "${pub}"
+  if ! openssl pkeyutl -verify -rawin -pubin -inkey "${pub}" -sigfile "${sig}" -in "${tgz}" >/dev/null 2>&1; then
+    rm -f "${pub}"
+    echo "ПОДПИСЬ РЕЛИЗА НЕ СХОДИТСЯ. Архив подменён или собран не нами — обновление ОСТАНОВЛЕНО." >&2
+    exit 1
+  fi
+  rm -f "${pub}"
+  echo "✔ подпись релиза проверена (ed25519)"
+}
+
+# dist_token: prints the FD_DIST_TOKEN from .env, or nothing if unset/missing.
+# Optional — the dist repo may be public, in which case no token is needed.
+dist_token() {
+  [[ -f "${ENV_FILE}" ]] || return 0
+  grep -E '^FD_DIST_TOKEN=' "${ENV_FILE}" | cut -d= -f2- || true
+}
+
+# AUTH: only populated when a token is present in .env, so requests against a
+# public dist repo never carry an empty/bogus Authorization header.
+AUTH=()
+DIST_TOKEN="$(dist_token)"
+[[ -n "${DIST_TOKEN}" ]] && AUTH=(-H "Authorization: Bearer ${DIST_TOKEN}")
+
+gh_api() { curl -fsSL "${AUTH[@]}" \
+  -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${DIST_REPO}$1"; }
+
+restart_services() {
+  systemctl daemon-reload
+  systemctl restart "${SERVICE}"
+  if [[ -f "/etc/systemd/system/${PORTAL_SERVICE}.service" ]]; then
+    systemctl restart "${PORTAL_SERVICE}"
+  fi
+}
+
+healthcheck() {
+  for _ in $(seq 1 20); do
+    curl -fsS "http://127.0.0.1:${FD_PORT}/health" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+portal_healthcheck() {
+  [[ -f "/etc/systemd/system/${PORTAL_SERVICE}.service" ]] || return 0
+  for _ in $(seq 1 20); do
+    curl -fsS "http://127.0.0.1:${PORTAL_PORT}/health" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+current_version() { cat "${INSTALL_DIR}/current/VERSION" 2>/dev/null || echo "none"; }
+
+switch_to() { # $1 = release dir name under releases/
+  ln -sfn "${RELEASES_DIR}/$1" "${INSTALL_DIR}/current"
+}
+
+uninstall_usage() {
+  cat <<EOF
+Usage: frostdeploy uninstall [--purge] [--yes]
+
+  (default)  remove the program (units, CLI, sudoers, engine code), but KEEP
+             data + secrets (.env, portal.env, /var/lib/frostdeploy*,
+             /srv/frostdeploy) so a later reinstall can resume.
+  --purge    on top of the above: full wipe — deletes /opt/frostdeploy
+             entirely (incl. secrets), /var/lib/frostdeploy*, deployed site
+             code under /srv/frostdeploy, and the unix users Freim Deploy
+             created (per-project users, then the '${FD_UNIX_USER}' user).
+             IRREVERSIBLE.
+  --yes      skip the interactive [y/N] confirmation
+EOF
+}
+
+# Uninstall — runs as root, deletes things. Every destructive path below is a
+# hardcoded literal (or a ${VAR:?}-guarded constant defined at the top of this
+# file), never a variable that could be empty/attacker-controlled.
+cmd_uninstall() {
+  need_root
+  local purge=false skip_confirm=false arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --purge) purge=true ;;
+      --yes) skip_confirm=true ;;
+      -h | --help)
+        uninstall_usage
+        return 0
+        ;;
+      *)
+        echo "uninstall: unknown flag '${arg}'" >&2
+        uninstall_usage
+        exit 1
+        ;;
+    esac
+  done
+
+  echo "This will remove the Freim Deploy program from this host."
+  echo ""
+  echo "Will be removed:"
+  echo "  - systemd units: ${SERVICE}, ${PORTAL_SERVICE} (if present), and every fd-*.service (deployed projects)"
+  echo "  - /usr/local/bin/frostdeploy, /usr/local/bin/frostdeploy-portal, ${MTLS_BIN}"
+  echo "  - ${SUDOERS_FILE}"
+  echo "  - ${HELPER_DIR} (root helpers + vendored restic/sqlite3)"
+  echo "  - the screenshot shooter: ${SCREENSHOT_BROWSER_DIR} (downloaded browser), ${SCREENSHOT_SETUP_BIN}, unix user '${SCREENSHOT_USER}'"
+  echo "  - ${SELFUPDATE_UNIT} (panel self-update)"
+  if [[ -f "${CADDY_OVERRIDE}" ]]; then
+    echo "  - Caddy override ${CADDY_OVERRIDE} — Caddy resets to a stock, panel-free config"
+  fi
+  echo "  - ${RELEASES_DIR} and ${INSTALL_DIR}/current (engine code)"
+  echo ""
+  if [[ "${purge}" == "true" ]]; then
+    echo "--purge requested — FULL WIPE, also removes:"
+    echo "  - ${INSTALL_DIR} entirely, INCLUDING ${ENV_FILE} and ${PORTAL_ENV_FILE} (secrets)"
+    echo "  - ${DATA_DIR} (panel database + backups)"
+    echo "  - ${PORTAL_DATA_DIR} (portal database)"
+    echo "  - ${SRV_DIR} (all deployed site code + data)"
+    echo "  - per-project unix users, then finally the '${FD_UNIX_USER}' service user"
+    echo ""
+    echo "THIS IS IRREVERSIBLE. All projects, backups and secrets will be lost."
+  else
+    echo "Will be KEPT (so a reinstall can resume without losing anything):"
+    echo "  - ${ENV_FILE}, ${PORTAL_ENV_FILE} (secrets, incl. ENCRYPTION_KEY)"
+    echo "  - ${DATA_DIR}, ${PORTAL_DATA_DIR} (databases + backups)"
+    echo "  - ${SRV_DIR} (deployed site code)"
+    echo ""
+    echo "Run 'frostdeploy uninstall --purge' afterwards for a full wipe."
+  fi
+  echo ""
+
+  if [[ "${skip_confirm}" != "true" ]]; then
+    local reply=""
+    read -r -p "Proceed? [y/N] " reply || reply=""
+    case "${reply}" in
+      y | Y | yes | YES) ;;
+      *)
+        echo "Aborted."
+        exit 1
+        ;;
+    esac
+  fi
+
+  echo "Stopping and removing the panel and portal units..."
+  systemctl stop "${SERVICE}" 2>/dev/null || true
+  systemctl disable "${SERVICE}" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE}.service"
+  if [[ -f "/etc/systemd/system/${PORTAL_SERVICE}.service" ]]; then
+    systemctl stop "${PORTAL_SERVICE}" 2>/dev/null || true
+    systemctl disable "${PORTAL_SERVICE}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${PORTAL_SERVICE}.service"
+    # Wave 2: the old CLI portal install left "ufw allow 9100" behind and the
+    # portal itself now binds 127.0.0.1 — close the leftover hole if present.
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "^Status: active"; then
+      # shellcheck disable=SC2015 # C здесь — `true`: правило ловит случай, когда
+      # ветка «иначе» выполняется при успешном A, но выполнять тут нечего. Смысл
+      # строки — «не роняй скрипт под set -e, если правила уже нет».
+      ufw status | grep -q "9100" && ufw delete allow 9100 >/dev/null 2>&1 || true
+    fi
+  fi
+
+  echo "Removing the self-update unit..."
+  systemctl stop "${SELFUPDATE_UNIT}" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SELFUPDATE_UNIT}"
+
+  echo "Stopping and removing deployed-project units..."
+  # Guard the glob: with nullglob, no match means an EMPTY array, never the
+  # literal string "fd-*.service" — so a no-project host is a clean no-op.
+  shopt -s nullglob
+  local unit_files=(/etc/systemd/system/fd-*.service)
+  local site_dirs=("${SRV_DIR}"/*/)
+  shopt -u nullglob
+  local project_users=()
+
+  # ── Юниты — не единственный след проекта (PLT-F17) ────────────────────────
+  #
+  # Живой прогон 2026-09-03: после `--purge`, отрапортовавшего «deployed sites
+  # are gone», на хосте остались юзер и группа `fd-plt6-astro`. Причина в том,
+  # что юзеры искались ТОЛЬКО по строкам `User=` в юнит-файлах, а у
+  # СТАТИЧЕСКОГО сайта юнита нет вовсе — его отдаёт Caddy напрямую. Значит
+  # аккаунт каждого статического проекта переживал снос, а статика — самый
+  # частый вид сайта. Осиротевшие группы потом роняли следующую установку.
+  #
+  # Второй источник — сами каталоги сайтов. Берём не производную от имени
+  # проекта, а ФАКТ с диска: `/srv/frostdeploy/<проект>` принадлежит
+  # `frostdeploy:fd-<проект>`, то есть группа-владелец и есть искомое имя.
+  # Собрать надо здесь: ниже `--purge` удалит `${SRV_DIR}` целиком.
+  local site_dir owner_group
+  for site_dir in "${site_dirs[@]}"; do
+    owner_group="$(stat -c '%G' "${site_dir%/}" 2>/dev/null || true)"
+    if [[ "${owner_group}" =~ ^fd-[a-z0-9_-]+$ ]]; then
+      project_users+=("${owner_group}")
+    fi
+  done
+  if [[ ${#unit_files[@]} -eq 0 ]]; then
+    echo "  none found"
+  else
+    local unit_file svc user
+    for unit_file in "${unit_files[@]}"; do
+      svc="$(basename "${unit_file}" .service)"
+      # Capture the unit's User= BEFORE deleting it — --purge needs it to
+      # remove the matching per-project unix account. Only names matching the
+      # fd-<project> pattern deriveUnixUser()/project-service.ts actually
+      # creates are ever collected (never `frostdeploy`, never `root`).
+      user="$(grep -m1 '^User=' "${unit_file}" | cut -d= -f2- || true)"
+      if [[ "${user}" =~ ^fd-[a-z0-9_-]+$ ]]; then
+        project_users+=("${user}")
+      fi
+      systemctl stop "${svc}" 2>/dev/null || true
+      systemctl disable "${svc}" 2>/dev/null || true
+      rm -f "${unit_file}"
+      echo "  removed ${svc}"
+    done
+  fi
+
+  echo "Removing CLI binaries..."
+  rm -f /usr/local/bin/frostdeploy
+  rm -f /usr/local/bin/frostdeploy-portal
+  # В ОБОИХ режимах, как файлы съёмщика ниже: это программа, а не данные, и
+  # harden-host.sh кладёт её заново на следующей установке. См. MTLS_BIN.
+  rm -f "${MTLS_BIN}"
+
+  echo "Removing sudoers whitelist..."
+  rm -f "${SUDOERS_FILE}"
+
+  # ── Root-хелперы — это ПРОГРАММА, а не данные (PLT-F20) ───────────────────
+  #
+  # Живой прогон 2026-09-03: после `--purge`, отрапортовавшего «program, data,
+  # secrets and deployed sites are gone», на хосте остались 33 МБ в
+  # ${HELPER_DIR} — привилегированная половина платформы: fd-create-user,
+  # fd-run-build, fd-install-unit, fd-db, fd-restore-apply плюс вендоренные
+  # restic и sqlite3. Снос убирал sudoers-разрешения на них, но не их самих.
+  #
+  # Само по себе это не эскалация (без sudoers непривилегированный вызвать их
+  # не может, а root и так root), но:
+  #  - «полностью удалён» перестаёт быть правдой, а критерий чистоты PLT-1
+  #    именно по этому каталогу проверить и нельзя;
+  #  - при переустановке `install_helper` в harden-host.sh ОТКАЗЫВАЕТСЯ
+  #    перезаписывать существующий хелпер, если источник не root-owned, —
+  #    то есть застрявшая копия старой версии способна пережить установку
+  #    новой и молча остаться работать.
+  #
+  # Снимаем в ОБОИХ режимах: без `--purge` сохраняются секреты, базы и код
+  # сайтов, а хелперы туда не относятся — их безусловно и идемпотентно ставит
+  # заново harden-host.sh при следующей установке.
+  if [[ -d "${HELPER_DIR}" ]]; then
+    echo "Removing root helpers (${HELPER_DIR})..."
+    rm -rf "${HELPER_DIR:?}"
+  fi
+
+  # ── Съёмщик превью — тоже ПРОГРАММА, а не данные (ROADMAP §3.12) ──────────
+  #
+  # Снимается в ОБОИХ режимах, по тому же правилу, что root-хелперы строкой
+  # выше: без `--purge` мы сохраняем секреты, базы и код сайтов, а скачанный
+  # браузер к ним не относится — это 280 МБ исполняемого кода, который
+  # `fd-screenshot-setup --install` положит заново одной командой.
+  #
+  # Юзер уходит вместе с ним, и это не педантизм: после PLT-F17 известно, что
+  # осиротевший `fd-*`-аккаунт переживает снос, а его группа потом роняет
+  # следующую установку (PLT-F14).
+  if [[ -d "${SCREENSHOT_BROWSER_DIR}" ]] || id "${SCREENSHOT_USER}" >/dev/null 2>&1; then
+    echo "Removing the screenshot shooter (browser, job dirs, ${SCREENSHOT_USER})..."
+    systemctl stop 'fd-screenshot@*' 2>/dev/null || true
+    rm -rf "${SCREENSHOT_BROWSER_DIR:?}" "${SCREENSHOT_JOB_DIR:?}"
+    rm -f "${SCREENSHOT_APPARMOR}"
+    userdel "${SCREENSHOT_USER}" 2>/dev/null || true
+    if getent group "${SCREENSHOT_USER}" >/dev/null 2>&1; then
+      groupdel "${SCREENSHOT_USER}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "${SCREENSHOT_SETUP_BIN}"
+
+  if [[ -f "${CADDY_OVERRIDE}" ]]; then
+    echo "Resetting Caddy (panel owned it — foreign Caddy installs are never touched)..."
+    # Best-effort: an unreachable admin API must not abort the uninstall.
+    curl -fsS -X POST http://localhost:2019/load -H 'Content-Type: application/json' -d '{}' >/dev/null 2>&1 || true
+    rm -f "${CADDY_OVERRIDE}"
+    # Каталог drop-in оставался пустым, но существующим (PLT-F20). `rmdir` без
+    # `-p` и без `-f`: если туда положил свой override кто-то ещё, каталог не
+    # пуст и команда просто ничего не сделает.
+    rmdir "${CADDY_OVERRIDE_DIR}" 2>/dev/null || true
+    systemctl daemon-reload || true
+    systemctl restart caddy 2>/dev/null || echo "  warning: could not restart caddy — check it manually" >&2
+  fi
+
+  # Таймеры и сокеты глоб выше не собирал — он смотрел только `*.service`, и
+  # `fd-backup@.timer` переживал снос (PLT-F17).
+  shopt -s nullglob
+  local leftover=(/etc/systemd/system/fd-*)
+  shopt -u nullglob
+  local left
+  for left in "${leftover[@]}"; do
+    systemctl disable --now "$(basename "${left}")" 2>/dev/null || true
+    rm -rf "${left}"
+    echo "  removed $(basename "${left}")"
+  done
+
+  echo "Removing engine code (keeping ${ENV_FILE} / ${PORTAL_ENV_FILE})..."
+  rm -rf "${RELEASES_DIR:?}"
+  rm -f "${INSTALL_DIR}/current"
+
+  # Tolerate a transient reload failure: everything above is already removed, so
+  # an abort here would only leave the teardown half-reported, not half-done.
+  systemctl daemon-reload || true
+
+  if [[ "${purge}" == "true" ]]; then
+    echo "Purging data, secrets and deployed site code..."
+    rm -rf "${DATA_DIR:?}"
+    rm -rf "${PORTAL_DATA_DIR:?}"
+    rm -rf "${SRV_DIR:?}"
+    rm -rf "${INSTALL_DIR:?}"
+
+    # Объявление снаружи `if`: ниже массив читает ещё и уборка групп, а при
+    # пустом списке проектов ветка не выполнится вовсе.
+    local uniq_users=() u
+    if [[ ${#project_users[@]} -gt 0 ]]; then
+      mapfile -t uniq_users < <(printf '%s\n' "${project_users[@]}" | sort -u)
+      for u in "${uniq_users[@]}"; do
+        # Defense in depth on top of the fd-<project> regex above: never
+        # userdel the main service account or root, whatever a stray unit said.
+        if [[ "${u}" == "${FD_UNIX_USER}" || "${u}" == "root" ]]; then
+          continue
+        fi
+        userdel "${u}" 2>/dev/null || true
+        echo "  removed unix user ${u}"
+      done
+    fi
+
+    userdel "${FD_UNIX_USER}" 2>/dev/null || true
+    echo "  removed unix user ${FD_UNIX_USER}"
+
+    # `userdel` снимает одноимённую группу только если в ней не осталось
+    # членов. Порядок выше это обеспечивает, но осиротевшая группа — не
+    # косметика: именно на ней падал следующий `install.sh` (PLT-F14), поэтому
+    # добиваем явно. Только пустые и только наши: `getent group` печатает
+    # членов последним полем.
+    local leftover_group
+    for leftover_group in "${uniq_users[@]}" "${FD_UNIX_USER}"; do
+      if [[ "$(getent group "${leftover_group}" 2>/dev/null | cut -d: -f4)" == "" ]] \
+        && getent group "${leftover_group}" > /dev/null 2>&1; then
+        groupdel "${leftover_group}" 2>/dev/null || true
+        echo "  removed group ${leftover_group}"
+      fi
+    done
+
+    # `/etc/frostdeploy` (base-dirs и конфиг бэкап-агента) снос не трогал вовсе.
+    rm -rf "${ETC_DIR:?}"
+
+    echo ""
+    echo "✔ Freim Deploy fully removed (--purge): program, data, secrets and deployed sites are gone."
+  else
+    echo ""
+    echo "✔ Freim Deploy program removed. Kept for a future reinstall:"
+    echo "  - ${ENV_FILE}"
+    echo "  - ${PORTAL_ENV_FILE}"
+    echo "  - ${DATA_DIR}"
+    echo "  - ${PORTAL_DATA_DIR}"
+    echo "  - ${SRV_DIR}"
+    echo ""
+    echo "Run 'frostdeploy uninstall --purge' for a full wipe."
+  fi
+}
+
+cmd="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+
+case "$cmd" in
+  status)  systemctl status "${SERVICE}" --no-pager ;;
+  logs)    journalctl -u "${SERVICE}" -f ;;
+  restart) need_root; restart_services; echo "✔ restarted" ;;
+
+  update)
+    need_root
+    PREV="$(current_version)"
+    LATEST_JSON="$(gh_api /releases/latest)"
+    TAG="$(echo "${LATEST_JSON}" | jq -r .tag_name)"; VERSION="${TAG#v}"
+    # Tag-derived; goes into filesystem paths (incl. rm -rf) — refuse anything
+    # that could traverse (../) or start with a dot/dash.
+    [[ "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] \
+      || { echo "refusing suspicious version '${VERSION}'" >&2; exit 1; }
+    if [[ "${VERSION}" == "${PREV}" ]]; then echo "Already on ${VERSION}"; exit 0; fi
+    ASSET_ID="$(echo "${LATEST_JSON}" | jq -r '.assets[] | select(.name|endswith("linux-x64.tar.gz")) | .id')"
+    [[ -n "${ASSET_ID}" && "${ASSET_ID}" != "null" ]] \
+      || { echo "Release ${TAG} has no linux-x64 tarball" >&2; exit 1; }
+    echo "Updating ${PREV} → ${VERSION}..."
+    TMP_TGZ="$(mktemp)"
+    TMP_SIG="$(mktemp)"
+    curl -fsSL "${AUTH[@]}" -H "Accept: application/octet-stream" \
+      -o "${TMP_TGZ}" "https://api.github.com/repos/${DIST_REPO}/releases/assets/${ASSET_ID}"
+    SIG_ID="$(echo "${LATEST_JSON}" | jq -r '.assets[] | select(.name|endswith(".tar.gz.sig")) | .id')"
+    if [[ -n "${SIG_ID}" && "${SIG_ID}" != "null" ]]; then
+      curl -fsSL "${AUTH[@]}" -H "Accept: application/octet-stream" \
+        -o "${TMP_SIG}" "https://api.github.com/repos/${DIST_REPO}/releases/assets/${SIG_ID}"
+    fi
+    verify_release "${TMP_TGZ}" "${TMP_SIG}"
+    # --no-same-owner/--no-same-permissions: архив не должен диктовать владельца
+    # и права распакованных файлов (setuid в том числе).
+    tar -xzf "${TMP_TGZ}" --no-same-owner --no-same-permissions -C "${RELEASES_DIR}"
+    rm -f "${TMP_TGZ}" "${TMP_SIG}"
+    # Guarded with :? — RELEASES_DIR is a fixed constant so this can't really
+    # go empty, but a bare rm -rf "${VAR}/x" one line above a prune loop that
+    # already needs the same guard is exactly the kind of copy-paste trap this
+    # protects against if RELEASES_DIR is ever refactored to come from outside.
+    rm -rf "${RELEASES_DIR:?}/${VERSION}"
+    mv "${RELEASES_DIR}/frostdeploy-${VERSION}" "${RELEASES_DIR}/${VERSION}"
+
+    # Host-side files FIRST (same lesson as the old CLI: a failed restart must
+    # not leave next update running old scripts). The signature-covered tree
+    # stays root-owned until every file root executes or installs has been
+    # consumed. Chowning it first created a TOCTOU window where a compromised
+    # frostdeploy process could replace prepare-host.sh after verification and
+    # before this root shell executed it.
+    bash "${RELEASES_DIR}/${VERSION}/scripts/prepare-host.sh"
+    install -m 644 "${RELEASES_DIR}/${VERSION}/scripts/frostdeploy.service" \
+      "/etc/systemd/system/${SERVICE}.service"
+    if [[ -f "/etc/systemd/system/${PORTAL_SERVICE}.service" ]]; then
+      install -m 644 "${RELEASES_DIR}/${VERSION}/scripts/fd-portal.service" \
+        "/etc/systemd/system/${PORTAL_SERVICE}.service"
+    fi
+    install -m 755 "${RELEASES_DIR}/${VERSION}/scripts/frostdeploy" /usr/local/bin/frostdeploy
+    if [[ -f /usr/local/bin/frostdeploy-portal ]]; then
+      install -m 755 "${RELEASES_DIR}/${VERSION}/scripts/frostdeploy-portal" /usr/local/bin/frostdeploy-portal
+    fi
+    # Runtime code must be readable by the service account, but ownership is
+    # transferred only after the last privileged consumer above has finished.
+    chown -R frostdeploy:frostdeploy "${RELEASES_DIR}/${VERSION}"
+
+    switch_to "${VERSION}"
+    restart_services
+    if healthcheck && portal_healthcheck; then
+      echo "✔ updated to ${VERSION}"
+      # prune: keep newest KEEP_RELEASES. grep -vx "${VERSION}" is a belt-and-
+      # braces guard — VERSION is the release we just switched to and
+      # healthchecked, so it must never be deleted even if a stray/renamed
+      # entry under releases/ ever confused the `sort -V` ordering.
+      # shellcheck disable=SC2012 # `find` has no version-aware sort; release
+      # dir names are plain semver written by us, so ls|sort -V is safe here.
+      ls -1 "${RELEASES_DIR}" | sort -V | head -n "-${KEEP_RELEASES}" | { grep -vx "${VERSION}" || true; } | while read -r old; do
+        rm -rf "${RELEASES_DIR:?}/${old}"; echo "  pruned ${old}"
+      done
+    else
+      echo "✖ healthcheck failed — rolling back to ${PREV}" >&2
+      if [[ "${PREV}" != "none" ]]; then
+        switch_to "${PREV}"
+        restart_services
+      fi
+      exit 1
+    fi
+    ;;
+
+  rollback)
+    need_root
+    CUR="$(current_version)"
+    # shellcheck disable=SC2012 # same reasoning as the prune loop above.
+    PREV="$(ls -1 "${RELEASES_DIR}" | sort -V | grep -vx "${CUR}" | tail -1 || true)"
+    [[ -n "${PREV}" ]] || { echo "No previous release to roll back to." >&2; exit 1; }
+    echo "Rolling back ${CUR} → ${PREV}..."
+    switch_to "${PREV}"
+    restart_services
+    if healthcheck && portal_healthcheck; then echo "✔ rolled back to ${PREV}"; else echo "✖ healthcheck failed on ${PREV}" >&2; exit 1; fi
+    ;;
+
+  reset-password)
+    need_root
+    cd "${INSTALL_DIR}/current"
+    set -a
+    # ENV_FILE is a fixed constant (.env at INSTALL_DIR); shellcheck just
+    # can't prove that statically.
+    # shellcheck source=/dev/null
+    . "${ENV_FILE}"
+    set +a
+    node tools/reset-password.js "$@"
+    ;;
+
+  # Re-seal every stored secret under the current ENCRYPTION_KEY. Used to rotate
+  # the key (new value in ENCRYPTION_KEY, previous one in ENCRYPTION_KEY_OLD) and
+  # to upgrade pre-versioning ciphertext. Safe to interrupt and re-run — each
+  # ciphertext records which key sealed it, so a half-converted database is still
+  # fully readable while ENCRYPTION_KEY_OLD is set.
+  reencrypt)
+    need_root
+    cd "${INSTALL_DIR}/current"
+    set -a
+    # shellcheck source=/dev/null
+    . "${ENV_FILE}"
+    set +a
+    node tools/reencrypt.js "$@"
+    ;;
+
+  # Platform-layer snapshot (data.db, portal.db+portal.env pair, mTLS, panel
+  # .env, portal uploads) into --out, with a manifest. Sourcing ENV_FILE gives
+  # it DATABASE_PATH the same way reset-password/reencrypt get it; --out is
+  # the only argument this verb actually requires.
+  snapshot)
+    need_root
+    cd "${INSTALL_DIR}/current"
+    set -a
+    # shellcheck source=/dev/null
+    . "${ENV_FILE}"
+    set +a
+    node tools/fd-snapshot.js "$@"
+    ;;
+
+  # ─── Уборка каталогов, оставшихся за сборщиком (QA F-42) ──────────────────
+  #
+  # Сборка идёт под fd-<project>, и на время сборки этот пользователь ВЛАДЕЕТ
+  # каталогом релиза. Возвращает дерево панели шаг --build-reclaim; до его
+  # починки (F-31/F-32) неудачный деплой обрывался раньше этого шага и оставлял
+  # каталог во владении сборщика навсегда. Панель такие каталоги удалить не
+  # может: `rm -rf` требует записи в КАЖДЫЙ подкаталог, а в группу проекта она
+  # не входит — то есть уборка старых релизов ломается молча и накапливает диск.
+  #
+  # Новые такие каталоги больше не появляются. Это разовая команда для тех, что
+  # уже есть. Идемпотентна: каталоги, которыми панель и так владеет, не трогает.
+  reclaim-releases)
+    need_root
+    HELPER="/usr/local/lib/frostdeploy/fd-create-user"
+    [[ -x "${HELPER}" ]] || { echo "Не найден ${HELPER} — обновите хост (harden-host.sh)." >&2; exit 1; }
+
+    DRY_RUN=false
+    [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=true
+
+    # Те же корни, что знает сам хелпер: на хосте может быть не только /srv.
+    ROOTS=()
+    if [[ -f /etc/frostdeploy/base-dirs ]]; then
+      while IFS= read -r line; do
+        line="${line%%#*}"; line="${line// /}"
+        [[ -n "${line}" && "${line}" == /* ]] && ROOTS+=("${line%/}")
+      done < /etc/frostdeploy/base-dirs
+    fi
+    [[ ${#ROOTS[@]} -gt 0 ]] || ROOTS=("${SRV_DIR}")
+
+    FOUND=0; FIXED=0; FAILED=0
+    shopt -s nullglob
+    for root in "${ROOTS[@]}"; do
+      for releases in "${root}"/*/releases; do
+        [[ -d "${releases}" ]] || continue
+        # Кому дерево принадлежит на самом деле — берём с родителя, а не из
+        # предположения: ровно так же рассуждает --build-reclaim.
+        TREE_OWNER="$(stat -c '%U' -- "${releases}")"
+        for release in "${releases}"/*; do
+          [[ -d "${release}" && ! -L "${release}" ]] || continue
+          OWNER="$(stat -c '%U' -- "${release}")"
+          [[ "${OWNER}" == fd-* ]] || continue
+
+          FOUND=$((FOUND + 1))
+          echo "  ${release}: владелец ${OWNER}, должен ${TREE_OWNER}"
+          [[ "${DRY_RUN}" == true ]] && continue
+
+          if getent passwd "${OWNER}" >/dev/null; then
+            if "${HELPER}" --build-reclaim "${OWNER}" "${release}"; then
+              FIXED=$((FIXED + 1))
+            else
+              FAILED=$((FAILED + 1))
+            fi
+          else
+            # Учётка сборщика уже удалена (проект снесли) — группой её не
+            # назначить, поэтому возвращаем каталог целиком владельцу дерева.
+            if chown -R -- "${TREE_OWNER}:${TREE_OWNER}" "${release}"; then
+              FIXED=$((FIXED + 1))
+            else
+              FAILED=$((FAILED + 1))
+            fi
+          fi
+        done
+      done
+    done
+    shopt -u nullglob
+
+    if [[ ${FOUND} -eq 0 ]]; then
+      echo "✔ каталогов, оставшихся за сборщиком, нет"
+    elif [[ "${DRY_RUN}" == true ]]; then
+      echo "Найдено ${FOUND}; ничего не изменено (--dry-run)."
+    else
+      echo "✔ возвращено ${FIXED} из ${FOUND}$([[ ${FAILED} -gt 0 ]] && echo ", не удалось ${FAILED}")"
+      [[ ${FAILED} -eq 0 ]] || exit 1
+    fi
+    ;;
+
+  uninstall) cmd_uninstall "$@" ;;
+
+  help|-h|--help) usage ;;
+  *) echo "Unknown command: $cmd" >&2; usage; exit 1 ;;
+esac

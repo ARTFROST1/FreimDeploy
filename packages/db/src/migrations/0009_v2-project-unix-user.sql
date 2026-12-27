@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `unix_user` text;

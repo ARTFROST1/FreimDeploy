@@ -1,0 +1,89 @@
+# ============================================================================
+#  Caddy-блоки для нового сайта. ДОБАВЬТЕ нужный блок в /etc/caddy/Caddyfile
+#  (не заменяйте файл целиком — на сервере могут жить другие сайты).
+#  Плейсхолдеры: {DOMAIN}, {SITE_NAME}, {PORT}
+#
+#  Caddy сам выпускает и продлевает TLS (Let's Encrypt). DNS A-запись для
+#  {DOMAIN} и www.{DOMAIN} должна указывать на IP сервера.
+#
+#  После правки:  caddy validate --config /etc/caddy/Caddyfile
+#                 systemctl reload caddy
+# ============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────
+#  ВАРИАНТ A — СТАТИКА (MODE=static): Caddy раздаёт dist/ напрямую, без Node.
+# ─────────────────────────────────────────────────────────────────────────
+{DOMAIN} {
+	redir https://www.{DOMAIN}{uri} permanent
+}
+
+www.{DOMAIN} {
+	root * /var/www/{SITE_NAME}/dist
+	encode gzip zstd
+	file_server
+
+	# trailingSlash: 'always' — отдаём /path/ как /path/index.html
+	try_files {path} {path}/index.html {path}/ =404
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		-Server
+	}
+
+	# Immutable-ассеты Astro (хеш в имени) — кэш на год
+	@astro path /_astro/*
+	header @astro Cache-Control "public, max-age=31536000, immutable"
+	@assets path *.woff2 *.webp *.avif *.jpg *.png *.svg *.ico
+	header @assets Cache-Control "public, max-age=2592000"
+
+	handle_errors {
+		@404 expression {http.error.status_code} == 404
+		rewrite @404 /404.html
+		file_server
+	}
+
+	log {
+		output file /var/log/caddy/{SITE_NAME}-access.log {
+			roll_size 50MiB
+			roll_keep 3
+		}
+		format json
+	}
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+#  ВАРИАНТ B — SSR (MODE=ssr): reverse_proxy на Node-процесс :{PORT}.
+#  Используйте ВМЕСТО варианта A (не оба сразу для одного домена).
+# ─────────────────────────────────────────────────────────────────────────
+# {DOMAIN} {
+# 	redir https://www.{DOMAIN}{uri} permanent
+# }
+#
+# www.{DOMAIN} {
+# 	encode gzip zstd
+#
+# 	header {
+# 		X-Content-Type-Options nosniff
+# 		X-Frame-Options SAMEORIGIN
+# 		Referrer-Policy strict-origin-when-cross-origin
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+# 		-Server
+# 	}
+#
+# 	@astro path /_astro/*
+# 	header @astro Cache-Control "public, max-age=31536000, immutable"
+#
+# 	log {
+# 		output file /var/log/caddy/{SITE_NAME}-access.log {
+# 			roll_size 50MiB
+# 			roll_keep 3
+# 		}
+# 		format json
+# 	}
+#
+# 	reverse_proxy 127.0.0.1:{PORT}
+# }

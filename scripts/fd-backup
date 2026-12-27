@@ -1,0 +1,879 @@
+#!/usr/bin/env bash
+#
+# fd-backup <instance> — one backup run of a single instance (platform | sites).
+#
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-backup and
+# started by fd-backup@<instance>.timer. Runs as the unprivileged `fd-backup`
+# user with AmbientCapabilities=CAP_DAC_READ_SEARCH: it reads the whole tree
+# and can write only inside /var/lib/frostdeploy-backup (ReadWritePaths).
+#
+# ─── What one run does ──────────────────────────────────────────────────────
+#
+#   1. load <instance>.conf (paths, non-secret) and <instance>.env (S3 creds);
+#   2. take a per-instance flock — a second run on top of a running one is a
+#      normal event, not an error, and exits 0;
+#   3. sites:    VACUUM INTO every shared/data/**/*.{db,sqlite,sqlite3} into
+#                staging, and exclude the live file plus its -wal/-shm from the
+#                file backup (a live SQLite file copied byte-wise is malformed);
+#      platform: run the panel's own bundled snapshot tool into staging;
+#   4. write manifest.json INTO staging, so it can never come unstuck from the
+#      data it describes;
+#   5. `restic snapshots` and, only if that fails, `restic init` — idempotent
+#      first run without a separate provisioning step;
+#   6. `restic backup` of staging + the live paths that need no staging copy;
+#   7. write /var/lib/frostdeploy-backup/last-<instance>.json and exit with
+#      restic's own exit code.
+#
+# Staging is removed by an EXIT trap on every path — success, restic failure,
+# a signal, or a `set -e` abort. It holds copies of client databases; leaving
+# them behind would quietly grow a second, unencrypted copy of every site.
+#
+# ─── Configuration ──────────────────────────────────────────────────────────
+#
+# Written by the root helper fd-backup-config (never by this script — it has no
+# write access to /etc). Both files are parsed here line by line against an
+# allowlist rather than sourced: a config file is data, and `source` on data
+# turns a typo into code execution.
+#
+#   /etc/frostdeploy/backup/<instance>.conf  0644 root:root  paths and flags
+#   /etc/frostdeploy/backup/<instance>.env   0600 root:root  S3 credentials
+#   /etc/frostdeploy/backup/repo-password-<instance>  0600 root:root
+#
+# Both live in a 0700 root:root directory. This agent reads them purely thanks
+# to CAP_DAC_READ_SEARCH; nothing else on the host can.
+#
+# ─── Environment overrides (FD_BACKUP_*) ────────────────────────────────────
+#
+# The directory constants and the paths of the executables the agent runs
+# (restic, sqlite3, node, fd-snapshot.js) can be overridden by ENVIRONMENT
+# variables — NOT by the conf file. That distinction is the whole point.
+#
+# The conf file is written by the panel (through fd-backup-config), and the
+# panel is exactly the process this agent must not trust: it runs as `frostdeploy`
+# and is the thing a compromised control plane owns. If the path of `restic`
+# were a conf key, the panel could point it at a script of its own and then
+# `systemctl start fd-backup@sites` — turning this agent's CAP_DAC_READ_SEARCH
+# into an arbitrary-file-read primitive over the whole host (/etc/shadow,
+# /root/.ssh, every shared/.env). It has no such primitive today; a settable
+# interpreter path would mint one. So these stay OUT of the allowlist.
+#
+# The environment, by contrast, is not attacker-reachable: under systemd it
+# comes only from the root-owned EnvironmentFile (whose keys fd-backup-config
+# constrains), and a hand-started agent runs without the ambient capability, so
+# redirecting its own run buys no access it did not already have. That is what
+# makes the override safe for the test-suite to use and useless to the panel.
+#
+set -euo pipefail
+
+# Локаль пиним по уроку BKP-F6 (fd-backup-config): диапазоны в глобах/регексах
+# bash сравниваются по collation локали, а этот скрипт гоняет БАЙТЫ имён
+# файлов. Здесь цена мягче (не отказ, а битый JSON отчёта -> провал прогона на
+# панели), но правило одно: скрипт, который валидирует байты, пинит локаль.
+export LC_ALL=C
+
+CONF_DIR="${FD_BACKUP_CONF_DIR:-/etc/frostdeploy/backup}"
+STATE_DIR="${FD_BACKUP_STATE_DIR:-/var/lib/frostdeploy-backup}"
+LIB_DIR="${FD_BACKUP_LIB_DIR:-/usr/local/lib/frostdeploy}"
+
+MAX_CONF_BYTES=65536
+
+log()  { echo "fd-backup: $1" >&2; }
+warn() { echo "fd-backup: WARNING: $1" >&2; WARNINGS+=("$1"); }
+
+# ─── Падение обязано оставить отчёт (BKP-F10) ───────────────────────────────
+#
+# last-<instance>.json — один файл на инстанс, который переписывает каждый
+# прогон. Пока die() просто выходил, упавший прогон оставлял на диске отчёт
+# ПРЕДЫДУЩЕГО — и панель, прочитав его, рисовала зелёную строку поверх
+# провала (живой прогон 2026-08-16: снимок панели не снялся, в интерфейсе
+# успех). Провал, который выглядит успехом, никто не чинит.
+#
+# Панель со своей стороны теперь проверяет свежесть отчёта и не приняла бы
+# вчерашний в любом случае — но тогда она знала бы только «отчёта нет».
+# Отчёт о падении несёт ПРИЧИНУ, и её видно в интерфейсе, а не только в
+# journal на чужом сервере.
+RESULT_READY=false
+die() {
+  echo "fd-backup: $1" >&2
+  write_failure_result "$1"
+  exit 1
+}
+
+# Штатный пропуск (лок занят): ok:true, снимка нет, причина в warnings.
+# Зелёный без снимка честнее красного: ошибки не случилось.
+write_skip_result() {
+  local tmp="${STATE_DIR}/last-${INSTANCE}.json.tmp.$$" w
+  local warn_json=()
+  for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do warn_json+=("$(json_str "${w}")"); done
+  {
+    printf '{"instance":%s,' "$(json_str "${INSTANCE}")"
+    printf '"ok":true,"exit_code":0,'
+    printf '"started_at":%s,' "$(json_str "${STARTED_AT}")"
+    printf '"finished_at":%s,' "$(json_str "$(now_utc)")"
+    printf '"db":[],"db_failed":[],'
+    printf '"warnings":[%s],' "$(join_json ${warn_json[@]+"${warn_json[@]}"})"
+    printf '"restic_summary":null}'
+    printf '\n'
+  } > "${tmp}" 2>/dev/null || return 0
+  chmod 0644 "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${STATE_DIR}/last-${INSTANCE}.json" 2>/dev/null || rm -f "${tmp}"
+  return 0
+}
+
+# Определена сразу за die(), хотя пользуется хелперами ниже: bash ищет функцию
+# в момент ВЫЗОВА, а вызвать её раньше RESULT_READY=true нельзя. Если бы она
+# была объявлена ниже, ранний die() упал бы на «command not found» и подменил
+# бы код выхода 1 на 127.
+write_failure_result() { # <причина>
+  [[ "${RESULT_READY}" == "true" ]] || return 0
+  local msg="$1" tmp="${STATE_DIR}/last-${INSTANCE}.json.tmp.$$" w
+  local warn_json=()
+  for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do warn_json+=("$(json_str "${w}")"); done
+  {
+    printf '{"instance":%s,' "$(json_str "${INSTANCE}")"
+    printf '"ok":false,'
+    # 1, а не код упавшей команды: сюда приходят отказы САМОГО агента (снимок
+    # не снят, конфиг непригоден), а не restic'а. Коды restic'а — только на
+    # штатном пути ниже, где 0 и 3 различаются.
+    printf '"exit_code":1,'
+    printf '"started_at":%s,' "$(json_str "${STARTED_AT:-$(now_utc)}")"
+    printf '"finished_at":%s,' "$(json_str "$(now_utc)")"
+    printf '"db":[],"db_failed":[],'
+    printf '"warnings":[%s],' "$(join_json ${warn_json[@]+"${warn_json[@]}"})"
+    printf '"error":%s,' "$(json_str "${msg}")"
+    printf '"restic_summary":null}'
+    printf '\n'
+  } > "${tmp}" 2>/dev/null || return 0
+  chmod 0644 "${tmp}" 2>/dev/null || true
+  mv -f "${tmp}" "${STATE_DIR}/last-${INSTANCE}.json" 2>/dev/null || rm -f "${tmp}"
+  return 0
+}
+
+WARNINGS=()
+INCLUDE_ARGS=()
+EXCLUDE_ARGS=()
+DB_OK_JSON=()
+DB_FAILED_JSON=()
+PG_JSON=()
+USERS_JSON=()
+STAGING=""
+
+# ─── JSON helpers ───────────────────────────────────────────────────────────
+# Everything this agent reports is assembled by hand: no jq on a client host,
+# and adding one would be a new dependency on someone else's server.
+json_escape() {
+  local s="$1" out c i
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  # Tabs and newlines are legal in a POSIX filename; unescaped they would
+  # produce a broken JSON document that the panel cannot parse at all.
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  # Any OTHER C0 control byte (0x01–0x1f) is just as illegal in a JSON string
+  # and just as legal in a filename. Rare, so the per-character rebuild only
+  # runs when one is actually present. NUL cannot occur — bash cannot hold it.
+  if [[ "${s}" == *[$'\x01'-$'\x1f']* ]]; then
+    out=""
+    for (( i=0; i<${#s}; i++ )); do
+      c="${s:i:1}"
+      if [[ "${c}" == [$'\x01'-$'\x1f'] ]]; then
+        printf -v c '\\u%04x' "'${c}"
+      fi
+      out+="${c}"
+    done
+    s="${out}"
+  fi
+  printf '%s' "${s}"
+}
+json_str() { printf '"%s"' "$(json_escape "$1")"; }
+
+# join_json <array items…> — comma-separated list for a JSON array body.
+join_json() {
+  local out="" item
+  for item in "$@"; do
+    [[ -n "${out}" ]] && out+=","
+    out+="${item}"
+  done
+  printf '%s' "${out}"
+}
+
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# ─── Config parsing ─────────────────────────────────────────────────────────
+#
+# KEY=VALUE, one per line, '#' comments and blank lines ignored. The key must
+# be on the allowlist below — which is THE SAME allowlist fd-backup-config
+# enforces when writing these files (scripts/fd-backup-config, KEEP IN SYNC;
+# scripts/__tests__/backup-agent.test.ts compares the two).
+#
+# CONF_KEYS — non-secret, <instance>.conf. Paths only, no executables: an
+# executable path here would let the panel choose what runs as this agent (see
+# the environment-override note at the top of the file).
+#
+# PG_DATABASES (task П6): comma-separated project slugs whose managed Postgres
+# database must go into the snapshot as a logical dump. NOT a path and not an
+# executable — the agent derives everything else from it, and `fd-db` validates
+# the slug again on its side.
+CONF_KEYS="SITES_ROOT INCLUDE_PATHS EXCLUDE_PATHS PG_DATABASES"
+# ENV_KEYS — credentials and repository, <instance>.env; exported for restic.
+# RESTIC_PASSWORD_FILE is deliberately NOT here: the agent defaults it to a
+# fixed per-instance path, and as a settable key it would let the panel aim
+# restic's password read at any file it names.
+ENV_KEYS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REPOSITORY RESTIC_CACHE_DIR RESTIC_COMPRESSION"
+
+declare -A CONF=()
+
+key_allowed() { # <key> <allowlist>
+  local k
+  for k in $2; do [[ "$1" == "${k}" ]] && return 0; done
+  return 1
+}
+
+# read_kv <file> <allowlist> <mode: conf|env>
+read_kv() {
+  local file="$1" allow="$2" mode="$3" line key value size
+  [[ -f "${file}" ]] || return 0
+  # Проверка чтения — ПОПЫТКОЙ открыть, не `-r`: `[[ -r ]]` это access(2), а
+  # ядро в access(2) считает права по реальному uid и обнуляет capabilities
+  # (урок BKP-F11). Каталог конфигов 0700 root, агент читает его ровно через
+  # CAP_DAC_READ_SEARCH — `-r` мог бы молча выбросить конфиг панели, и агент
+  # бэкапил бы дефолтный корень без единой ошибки.
+  { : < "${file}"; } 2>/dev/null || { warn "${file} is not readable — ignored"; return 0; }
+  size="$(wc -c < "${file}" | tr -d ' ')"
+  [[ "${size}" -le "${MAX_CONF_BYTES}" ]] || die "${file} is larger than ${MAX_CONF_BYTES} bytes"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    [[ "${line}" == *=* ]] || { warn "${file}: line without '=' ignored"; continue; }
+    key="${line%%=*}"
+    value="${line#*=}"
+    if ! key_allowed "${key}" "${allow}"; then
+      warn "${file}: unknown key ${key} ignored"
+      continue
+    fi
+    if [[ "${mode}" == "conf" ]]; then
+      CONF["${key}"]="${value}"
+    else
+      export "${key}=${value}"
+    fi
+  done < "${file}"
+}
+
+conf() { printf '%s' "${CONF[$1]:-$2}"; }
+
+# ─── Arguments ──────────────────────────────────────────────────────────────
+[[ $# -eq 1 ]] || die "usage: fd-backup <platform|sites>"
+INSTANCE="$1"
+[[ "${INSTANCE}" =~ ^(platform|sites)$ ]] || die "unknown instance '${INSTANCE}' (expected platform|sites)"
+
+read_kv "${CONF_DIR}/${INSTANCE}.conf" "${CONF_KEYS}" conf
+# Under systemd these are already in the environment (EnvironmentFile=), but a
+# hand-run `fd-backup sites` by an operator debugging a failed timer must work
+# the same way — as long as they can read the file, i.e. as root.
+read_kv "${CONF_DIR}/${INSTANCE}.env" "${ENV_KEYS}" env
+
+# Vendored binaries live next to the helpers (shipped in the signed tarball, no
+# download on a client host). The override comes from the ENVIRONMENT, never
+# from the conf file (see the note at the top); PATH is the final fallback so a
+# host with a distro restic keeps working and the test-suite can stub it.
+# An executable bit is NOT proof that a binary runs (BKP-F4, live run
+# 2026-08-16): the vendored sqlite3 used to be dynamically linked against a
+# newer glibc than Debian 12 ships, so it was -x, present, and died on every
+# invocation with "version `GLIBC_2.38' not found". Each candidate is
+# therefore probed before it is chosen.
+bin_works() { # <path> <probe-arg>
+  "$1" "$2" >/dev/null 2>&1
+}
+
+pick_bin() { # <name> <override> <probe-arg>
+  local name="$1" override="$2" probe="$3" from_path
+  # An explicit override is trusted as given: it comes from the environment
+  # of whoever is running this (an operator, or the test-suite's stubs), not
+  # from anything the panel can set.
+  if [[ -n "${override}" ]]; then printf '%s' "${override}"; return 0; fi
+  if [[ -x "${LIB_DIR}/${name}" ]] && bin_works "${LIB_DIR}/${name}" "${probe}"; then
+    printf '%s' "${LIB_DIR}/${name}"; return 0
+  fi
+  from_path="$(command -v "${name}" 2>/dev/null || true)"
+  if [[ -n "${from_path}" ]] && bin_works "${from_path}" "${probe}"; then
+    printf '%s' "${from_path}"; return 0
+  fi
+  # Nothing that actually runs — the caller decides how loudly to complain.
+  printf ''
+}
+
+RESTIC_BIN="$(pick_bin restic "${FD_BACKUP_RESTIC_BIN:-}" version)"
+SQLITE_BIN="$(pick_bin sqlite3 "${FD_BACKUP_SQLITE_BIN:-}" --version)"
+NODE_BIN="${FD_BACKUP_NODE_BIN:-/usr/bin/node}"
+FD_SNAPSHOT_JS="${FD_BACKUP_SNAPSHOT_JS:-/opt/frostdeploy/current/tools/fd-snapshot.js}"
+
+[[ -n "${RESTIC_BIN}" && -x "${RESTIC_BIN}" ]] \
+  || die "no working restic (looked at ${LIB_DIR}/restic and PATH) — is the release tarball installed?"
+
+# The sites instance snapshots every site database with VACUUM INTO; the
+# platform instance does not touch this binary at all (fd-snapshot uses the
+# panel's own better-sqlite3). Refusing the run is deliberate: without a
+# working sqlite3 every database would fall through to the "back up the live
+# file instead" branch below, and a byte-for-byte copy of a live SQLite file
+# is routinely unusable ("database disk image is malformed", spec §9.1) —
+# the run would report success while holding backups nobody can restore.
+if [[ "${INSTANCE}" == "sites" ]]; then
+  [[ -n "${SQLITE_BIN}" ]] || die "no working sqlite3 (looked at ${LIB_DIR}/sqlite3 and PATH). Site databases cannot be snapshotted consistently without it, and a raw copy of a live database is not a backup. Reinstall the release tarball, or install a system sqlite3 (apt-get install -y sqlite3)."
+fi
+[[ -n "${RESTIC_REPOSITORY:-}" ]] \
+  || die "RESTIC_REPOSITORY is not set — ${CONF_DIR}/${INSTANCE}.env missing or unreadable?"
+
+# The password file is a fixed per-instance path, not a configurable key: the
+# helper writes repo-password-<instance>, and letting the panel redirect it
+# elsewhere buys nothing but a way to aim restic at an arbitrary file.
+if [[ -f "${CONF_DIR}/repo-password-${INSTANCE}" ]]; then
+  export RESTIC_PASSWORD_FILE="${CONF_DIR}/repo-password-${INSTANCE}"
+fi
+
+# Значение прошло забор в fd-backup-config: оно обязано лежать под каталогом
+# состояния агента (§6.17) — иначе restic наполнял бы кэшем чужой раздел.
+# Здесь его не перепроверяем: файл пишет только root-хелпер, и вторая копия
+# правила разъехалась бы с первой (тот же принцип, что у allowlist'ов ключей).
+CACHE_DIR="${RESTIC_CACHE_DIR:-${STATE_DIR}/cache}"
+
+# ─── State directories ──────────────────────────────────────────────────────
+# harden-host.sh creates these; re-creating them here keeps a hand-run agent
+# and the test-suite honest, and costs nothing when they already exist.
+mkdir -p "${STATE_DIR}/cache" "${STATE_DIR}/staging" "${STATE_DIR}/restore" \
+  || die "cannot create state directories under ${STATE_DIR}"
+
+# С этого момента падение можно ЗАПИСАТЬ: инстанс проверен, каталог есть.
+# До этой строки die() только кричит в journal — писать отчёт некуда и не о чем.
+RESULT_READY=true
+
+# ─── Lock ───────────────────────────────────────────────────────────────────
+# Per instance, not global: platform and sites may legitimately overlap.
+# flock on an inherited descriptor releases the lock when this process exits,
+# whatever the reason — no stale lock file to clean up after a kill -9.
+LOCK_FILE="${STATE_DIR}/lock-${INSTANCE}"
+exec 9>"${LOCK_FILE}" || die "cannot open lock file ${LOCK_FILE}"
+if ! flock -n 9; then
+  log "another ${INSTANCE} run holds the lock — nothing to do"
+  # Отчёт о ШТАТНОМ пропуске (аудит 2026-08-17): без него панель, запустившая
+  # прогон вручную поверх идущего таймерного, читала вчерашний отчёт, ловила
+  # проверку свежести (BKP-F10) и писала «агент упал до записи результата» —
+  # неверный диагноз для события, в котором никто не падал.
+  STARTED_AT="$(now_utc)"
+  WARNINGS+=("another ${INSTANCE} run holds the lock — this invocation did nothing")
+  write_skip_result
+  exit 0
+fi
+
+# ─── Sweep debris from a killed predecessor ─────────────────────────────────
+# The EXIT trap cleans up on SIGTERM, but RuntimeMaxSec escalates to SIGKILL
+# ~90s later, and SIGKILL runs no trap. A run cut down that way leaves its
+# staging dir (unencrypted copies of every database), its .ndjson sibling and a
+# half-written result tempfile behind, and they would accumulate run after run.
+# We hold the per-instance lock now, so no live run of THIS instance can own any
+# of them — removing them here is safe and is the only place it is.
+rm -rf -- "${STATE_DIR}/staging/${INSTANCE}."* 2>/dev/null || true
+rm -f  -- "${STATE_DIR}/last-${INSTANCE}.json.tmp."* 2>/dev/null || true
+
+# ─── Staging ────────────────────────────────────────────────────────────────
+STAGING="$(mktemp -d "${STATE_DIR}/staging/${INSTANCE}.XXXXXX")"
+# restic's own NDJSON output is a SIBLING of staging, never inside it: a file
+# being written while restic walks the very directory it is backing up ends up
+# in the snapshot half-finished.
+RESTIC_JSON="${STAGING}.ndjson"
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+cleanup() {
+  [[ -n "${STAGING}" && -d "${STAGING}" ]] && rm -rf "${STAGING}"
+  [[ -n "${STAGING}" ]] && rm -f "${STAGING}.ndjson"
+  return 0
+}
+trap cleanup EXIT
+
+STARTED_AT="$(now_utc)"
+
+# ─── SQLite snapshots ───────────────────────────────────────────────────────
+#
+# VACUUM INTO, not `.backup` and not `cp`: measured in spec §9.1 against a live
+# foreign writer, `.backup` never converges (killed at 90s, 0 bytes) and `cp`
+# yields "database disk image is malformed". VACUUM INTO runs inside one read
+# transaction and finished in 949 ms on a 257 MB WAL database.
+#
+# `-readonly` opens the source with SQLITE_OPEN_READONLY. VACUUM INTO does not
+# write the source anyway, but this agent has CAP_DAC_READ_SEARCH — which
+# overrides read and directory-search checks ONLY, never write permission — so
+# the flag states the intent that the kernel already enforces, and it means a
+# misconfigured run as a more privileged user still cannot touch a client's
+# live database.
+#
+# ─── The immutable=1 fallback is DANGEROUS if applied too widely ────────────
+#
+# A read-only open can fail for two very different reasons, and only ONE is
+# safe to retry with immutable=1:
+#
+#   * CANTOPEN ("unable to open database file"): a WAL-mode header with no
+#     usable -shm that the read-only reader may not create. If AND ONLY IF the
+#     -wal file is also empty does this mean "nobody has the database open and
+#     there is nothing uncheckpointed to lose". immutable=1 tells SQLite to
+#     skip the -wal/-shm machinery entirely and read the main file as-is.
+#   * "database is locked" / a NON-empty -wal: a writer IS active (an
+#     EXCLUSIVE-locking writer has no shared -shm at all). immutable=1 would
+#     then read the main file and SILENTLY IGNORE every committed-but-not-yet-
+#     checkpointed transaction in the -wal. quick_check cannot catch this — it
+#     validates the b-tree of the DESTINATION, not whether the source's WAL was
+#     applied. That is durable, invisible data loss, so we must NOT do it.
+#
+# Hence: fall back to immutable=1 only on CANTOPEN with an empty -wal, and when
+# we do, the caller must ALSO keep the live files in the file backup (a
+# byte-exact copy of the main file plus its sidecars) rather than excluding
+# them — the same "a hole is worse than a byte copy" rule the failure branch
+# already follows.
+sql_quote() { local s="$1"; printf "'%s'" "${s//\'/\'\'}"; }
+
+sqlite_ro() { "${SQLITE_BIN}" -readonly "$@"; }
+
+# Prints "<page_count>" (or "<page_count> immutable") on success, the error on
+# failure. It runs in a command substitution, i.e. a subshell, so it must
+# report back through stdout — an array appended to in here would be lost.
+snapshot_db() { # <src> <dest>
+  local src="$1" dest="$2" out check pages how=""
+  rm -f "${dest}"
+  if out="$(sqlite_ro "${src}" "VACUUM INTO $(sql_quote "${dest}")" 2>&1)"; then
+    :
+  elif { [[ "${out}" == *"unable to open database file"* ]] \
+      || [[ "${out}" == *"attempt to write a readonly database"* ]]; } \
+    && [[ ! -s "${src}-wal" ]] \
+    && [[ "${src}" != *[$'\n''?#%']* ]] \
+    && out="$(sqlite_ro "file:${src}?immutable=1" "VACUUM INTO $(sql_quote "${dest}")" 2>&1)"; then
+    # CANTOPEN-or-READONLY_CANTINIT + empty -wal only: both messages are the
+    # SAME physical situation — a read-only reader that cannot initialise the
+    # WAL machinery because the -shm is absent and may not be created. Which
+    # one surfaces is platform/VFS-dependent (macOS reports CANTOPEN "unable
+    # to open database file"; Linux reports SQLITE_READONLY_CANTINIT "attempt
+    # to write a readonly database" — caught by CI the first time this test
+    # ran on Linux). Every OTHER failure mode (locked, busy, non-empty -wal)
+    # must still fall through to the error branch instead of being papered
+    # over with a possibly-stale snapshot — see the block above.
+    how=" immutable"
+  else
+    rm -f "${dest}"
+    printf '%s' "${out}"
+    return 1
+  fi
+
+  # A zero-length file passes PRAGMA integrity_check (spec §9.2), so page_count
+  # is checked too. quick_check, not integrity_check: ~11x cheaper, and the
+  # full check belongs in the daily drill, not in every nightly run.
+  if ! check="$(sqlite_ro "${dest}" 'PRAGMA quick_check;' 2>&1)" || [[ "${check}" != "ok" ]]; then
+    rm -f "${dest}"
+    printf 'quick_check: %s' "${check}"
+    return 1
+  fi
+  pages="$(sqlite_ro "${dest}" 'PRAGMA page_count;' 2>/dev/null || echo 0)"
+  if [[ ! "${pages}" =~ ^[0-9]+$ ]] || [[ "${pages}" -le 0 ]]; then
+    rm -f "${dest}"
+    printf 'page_count: %s' "${pages}"
+    return 1
+  fi
+  printf '%s%s' "${pages}" "${how}"
+}
+
+file_size() { wc -c < "$1" | tr -d ' '; }
+
+# stat -c is GNU; the BSD form keeps the agent (and its tests) runnable on a
+# developer's Mac. On every host it ever ships to, the first form answers.
+stat_owner() { stat -c '%U %u %g' -- "$1" 2>/dev/null || stat -f '%Su %u %g' -- "$1" 2>/dev/null; }
+
+# ─── Instance: sites ────────────────────────────────────────────────────────
+gather_sites() {
+  local sites_root proj slug db rel dest result pages err owner user uid gid p
+  sites_root="$(conf SITES_ROOT /srv/frostdeploy)"
+  sites_root="${sites_root%/}"
+
+  if [[ ! -d "${sites_root}" ]]; then
+    warn "sites root ${sites_root} does not exist — nothing to back up but the host config"
+  else
+    for proj in "${sites_root}"/*/; do
+      [[ -d "${proj}" ]] || continue
+      slug="$(basename "${proj}")"
+
+      # Ownership manifest: `useradd --system` hands out fresh numeric ids, so
+      # a restore onto a new host loses the mapping unless it was recorded.
+      owner="$(stat_owner "${proj%/}")" || owner=""
+      if [[ -n "${owner}" ]]; then
+        read -r user uid gid <<<"${owner}"
+        if [[ "${uid}" =~ ^[0-9]+$ && "${gid}" =~ ^[0-9]+$ ]]; then
+          USERS_JSON+=("{\"project\":$(json_str "${slug}"),\"path\":$(json_str "${proj%/}"),\"user\":$(json_str "${user}"),\"uid\":${uid},\"gid\":${gid}}")
+        fi
+      fi
+
+      [[ -d "${proj}shared/data" ]] || continue
+      # ─── `-H`: расходились ДВЕ проверки одного и того же (§6.17) ──────────
+      #
+      # `[[ -d ]]` выше РАЗЫМЕНОВЫВАЕТ симлинк, а `find` без флага — нет: на
+      # проекте, где `shared/data` сам симлинк на другой каталог (обычная
+      # раскладка, когда данные вынесены на отдельный том), условие пропускало
+      # дальше, а обход находил ровно ноль файлов. Итог — `"db":[]` и ЗЕЛЁНЫЙ
+      # отчёт при снимке без единой базы: ровно тот отказ, от которого бэкапы
+      # и защищают, с рапортом об успехе сверху. Хуже: живые файлы за таким
+      # симлинком в снимок не попадают и обычным путём (restic симлинки тоже
+      # не разыменовывает), то есть staged-копия — ЕДИНСТВЕННАЯ.
+      #
+      # `-H`, а не `-L`: разыменовывается ТОЛЬКО аргумент командной строки,
+      # ссылки внутри обхода — по-прежнему нет. Свойство ниже сохраняется
+      # дословно, и вопрос о циклах не встаёт: разыменование ровно одно.
+      #
+      # -type f, so a symlink planted in shared/data cannot pull an arbitrary
+      # file out of the host and into the snapshot.
+      while IFS= read -r db; do
+        [[ -n "${db}" ]] || continue
+        rel="${db#"${sites_root}"/}"
+        dest="${STAGING}/db/${rel}"
+        mkdir -p "$(dirname "${dest}")"
+        if result="$(snapshot_db "${db}" "${dest}")"; then
+          pages="${result%% *}"
+          if [[ "${result}" == *immutable ]]; then
+            # The snapshot may be missing uncheckpointed WAL content, so it is
+            # NOT authoritative: keep the live .db and its sidecars in the file
+            # backup too (do not add --exclude). The byte-exact copy is the one
+            # a restore should trust; the staged snapshot is a convenience.
+            warn "${db}: taken with immutable=1 — live files ALSO kept in the backup (staged snapshot may lack WAL)"
+            DB_OK_JSON+=("{\"path\":$(json_str "db/${rel}"),\"source\":$(json_str "${db}"),\"bytes\":$(file_size "${dest}"),\"page_count\":${pages},\"quick_check\":\"ok\",\"immutable\":true}")
+          else
+            DB_OK_JSON+=("{\"path\":$(json_str "db/${rel}"),\"source\":$(json_str "${db}"),\"bytes\":$(file_size "${dest}"),\"page_count\":${pages},\"quick_check\":\"ok\"}")
+            # The live file and its sidecars are excluded ONLY because a good,
+            # consistent snapshot of them now exists in staging.
+            EXCLUDE_ARGS+=(
+              --exclude "${db}" --exclude "${db}-wal" --exclude "${db}-shm"
+              # -journal: горячий rollback-журнал базы в journal_mode=DELETE.
+              # Не исключить его — значит привезти при restore ЧУЖОЙ журнал
+              # рядом со staged-копией другой раскладки страниц: SQLite
+              # «откатит» его поверх копии при первом открытии (аудит
+              # 2026-08-17). Той же причиной сайдкары проигравшего файла
+              # удаляет overlayStagedDbs на стороне панели.
+              --exclude "${db}-journal"
+            )
+          fi
+        else
+          err="${result}"
+          # Deliberately NOT excluded in this branch: a byte-copy of a database
+          # nobody could open is worth more than a hole in the backup.
+          warn "${db}: snapshot failed (${err}) — backing up the live file instead"
+          DB_FAILED_JSON+=("{\"path\":$(json_str "${rel}"),\"error\":$(json_str "${err}")}")
+        fi
+      done < <(find -H "${proj}shared/data" -type f \
+        \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) 2>/dev/null)
+    done
+    INCLUDE_ARGS+=("${sites_root}")
+    # Anchored to the configured root, not written as a loose `*/releases`:
+    # restic matches a pattern against the whole path, and an unanchored one
+    # would either miss or over-match depending on the depth of the tree.
+    # Rationale for each: code is in git, .cache is rebuilt.
+    EXCLUDE_ARGS+=(
+      --exclude "${sites_root}/*/releases"
+      --exclude "${sites_root}/*/current"
+      --exclude "${sites_root}/*/src"
+      --exclude "${sites_root}/*/shared/.cache"
+    )
+  fi
+
+  # Caddy's certificates and its whole config: without them a restored host
+  # re-issues everything from Let's Encrypt and hits rate limits mid-incident.
+  # `if`, not `[[ … ]] &&`: under `set -e` a loop whose LAST iteration ends in a
+  # false test returns 1 and would abort the whole run.
+  for p in /var/lib/caddy/.local/share/caddy \
+           /var/lib/caddy/.config/caddy/autosave.json \
+           /etc/frostdeploy; do
+    if [[ -e "${p}" ]]; then INCLUDE_ARGS+=("${p}"); fi
+  done
+}
+
+# ─── Managed PostgreSQL (task П6) ───────────────────────────────────────────
+#
+# A managed database lives inside Postgres, not in the project tree, so the
+# file backup above cannot see it at all — and copying $PGDATA byte-wise while
+# the server is running produces the same kind of unusable artefact a raw copy
+# of a live SQLite file does. A logical dump is the backup.
+#
+# ─── Как агент попадает в Postgres (§6.23, после BKP-F24) ───────────────────
+#
+# Раньше здесь был `sudo -n fd-db --dump <slug>` — и он не мог сработать
+# НИКОГДА: юнит агента держит `NoNewPrivileges=yes` (плюс
+# `RestrictSUIDSGID=yes`, который его подразумевает), а `sudo` — setuid,
+# и под этим флагом ядро повышения привилегий не даёт. Sudoers-грант был
+# недостижим по устройству, а stderr дампа уходил в /dev/null, поэтому три
+# недели ни одна управляемая база не попадала в снимок при зелёном отчёте.
+#
+# Теперь агент ходит СВОЕЙ ролью Postgres по локальному сокету:
+# `pg_hba.conf` Debian содержит `local all all peer`, то есть сервер пускает
+# того, чьё имя ОС совпадает с именем роли. Роль `fd-backup` заводит
+# `fd-db` (см. `grant_backup_role`) и делает её членом роли-владельца каждой
+# управляемой базы — ни пароля на диске, ни sudo, ни root.
+#
+# Замерено на живом хосте 2026-09-02: подключение проходит внутри ТОЧНОЙ
+# песочницы юнита (`ProtectSystem=strict` сокет не режет, `AF_UNIX` в
+# `RestrictAddressFamilies` есть), правок юнита не потребовалось.
+#
+# Права роли по-прежнему узкие: членство даёт содержимое ровно тех баз, что
+# агент и так бэкапит, и ничего сверх — ни создать базу, ни сменить пароль,
+# ни удалить.
+#
+# A failure to dump one database is a WARNING, never a failed run: the rest of
+# the snapshot (every site's files, every SQLite database) is still worth
+# taking, and the warning rides into the panel's report where it is visible.
+gather_pg() {
+  local list slug dest bytes pg_dump_bin pg_host db_name err
+  local -a slugs=()
+  list="$(conf PG_DATABASES '')"
+  [[ -n "${list}" ]] || return 0
+
+  # Executable paths come from the ENVIRONMENT, never from the conf file — the
+  # same rule (and the same reason) as restic/sqlite3 above: a settable
+  # interpreter path in a panel-written file would let the panel choose what
+  # runs with this agent's CAP_DAC_READ_SEARCH.
+  pg_dump_bin="${FD_BACKUP_PG_DUMP_BIN:-pg_dump}"
+  # Каталог сокета, а не хост: `-h /run/postgresql` заставляет libpq идти
+  # unix-сокетом, где и работает peer-аутентификация. Через TCP (127.0.0.1)
+  # `pg_hba` требует scram, то есть пароль, которого у роли нет намеренно.
+  pg_host="${FD_BACKUP_PG_HOST:-/run/postgresql}"
+  if ! command -v "${pg_dump_bin}" >/dev/null 2>&1 && [[ ! -x "${pg_dump_bin}" ]]; then
+    warn "PG_DATABASES is set but ${pg_dump_bin} is missing — managed databases NOT backed up"
+    return 0
+  fi
+
+  mkdir -p "${STAGING}/pg" || { warn "cannot create ${STAGING}/pg"; return 0; }
+  # `set -f` around the deliberate word-split, and back on immediately after
+  # (review M12). The value is unquoted here on purpose — comma-separated list
+  # → words — but without pathname expansion disabled a slug carrying a glob
+  # character is expanded against the CURRENT DIRECTORY before the loop ever
+  # sees it. The regexp below refuses such a slug, yet only if it survives as a
+  # word: a `*` that matched nothing does, one that matched something quietly
+  # turns into somebody's file names instead.
+  set -f
+  # shellcheck disable=SC2206  # deliberate word-split into slugs
+  slugs=(${list//,/ })
+  set +f
+  for slug in ${slugs[@]+"${slugs[@]}"}; do
+    [[ -n "${slug}" ]] || continue
+    # Validated here too, not only in the helper: this value becomes a FILE
+    # NAME in staging before the helper ever sees it.
+    if [[ ! "${slug}" =~ ^[a-z][a-z0-9-]{0,28}$ ]]; then
+      warn "PG_DATABASES: refusing slug '${slug}'"
+      continue
+    fi
+    dest="${STAGING}/pg/${slug}.dump"
+    # Имя базы ВЫВОДИТСЯ из слага ровно так же, как это делает `fd-db`
+    # (`NAME_PREFIX` + дефис→подчёркивание): принять имя снаружи значит
+    # принять `postgres` или `template1`. Синхронность двух реализаций
+    # закреплена тестом — разъедутся, и агент будет дампить не ту базу.
+    db_name="fdb_${slug//-/_}"
+    # `-w`: никогда не спрашивать пароль. Бэкап, вставший на приглашении
+    # ввода в 02:30, висит до таймаута прогона. Пароля у роли нет вовсе —
+    # вход peer'ом по сокету, — так что приглашение здесь означало бы, что
+    # мы попали не туда, и упасть сразу правильнее, чем ждать.
+    # `2>&1 >"${dest}"` именно в этом порядке: сначала stderr уводится в
+    # перехват подстановки, потом stdout — в файл. Обратный порядок отправил
+    # бы в отчёт сам дамп. Файла для stderr нет намеренно: staging целиком
+    # уезжает в снимок, и оставленный там `.err` попал бы в бэкап.
+    if err="$("${pg_dump_bin}" -Fc -w -h "${pg_host}" -d "${db_name}" 2>&1 >"${dest}")"; then
+      bytes="$(file_size "${dest}")"
+      if [[ "${bytes}" -gt 0 ]]; then
+        PG_JSON+=("{\"slug\":$(json_str "${slug}"),\"path\":$(json_str "pg/${slug}.dump"),\"bytes\":${bytes}}")
+      else
+        # An empty file in the snapshot looks like a backup and restores into
+        # nothing; the warning is the honest outcome.
+        rm -f "${dest}"
+        warn "pg_dump of ${slug} produced 0 bytes — NOT included"
+      fi
+    else
+      rm -f "${dest}"
+      # Первая строка причины — дальше идут подсказки клиента, которые в
+      # отчёте только шумят; длина ограничена, чтобы одна болтливая ошибка
+      # не разнесла манифест. Причина обязана быть: без неё диагноз ставится
+      # руками на живом хосте, чем BKP-F24 и обошёлся в три недели.
+      err="${err%%$'\n'*}"
+      warn "pg_dump ${db_name} failed — this database is NOT in the snapshot${err:+: ${err:0:200}}"
+    fi
+  done
+}
+
+# ─── Instance: platform ─────────────────────────────────────────────────────
+gather_platform() {
+  local out="${STAGING}/platform"
+  [[ -f "${FD_SNAPSHOT_JS}" ]] \
+    || die "platform snapshot tool ${FD_SNAPSHOT_JS} not found — is this the panel's host?"
+  [[ -x "${NODE_BIN}" ]] || die "node not found at ${NODE_BIN}"
+  # The tool takes data.db through the Online Backup API and portal.db through
+  # VACUUM INTO, copies both env files, uploads and mtls, and writes its own
+  # manifest — see server/scripts/fd-snapshot.ts.
+  #
+  # ─── Код возврата — НЕ доказательство того, что снимок снят (BKP-F9) ──────
+  #
+  # Живой прогон 2026-08-16: инструмент, вызванный по пути через симлинк
+  # релиза, из-за сравнения путей строкой не выполнял главную функцию и выходил
+  # НУЛЁМ. Проверка `|| die` пропускала это молча, staging оставался пустым, и
+  # в репозиторий уезжал зелёный снимок панели без единой базы — то есть ровно
+  # тот отказ, от которого бэкапы и защищают, с зелёным отчётом сверху.
+  #
+  # Поэтому дальше проверяются ДВА независимых свидетельства, а не одно:
+  #   * контракт stdout — ровно одна строка JSON с "ok":true (см. шапку
+  #     fd-snapshot.ts). Ловит «вышел нулём, ничего не напечатав»;
+  #   * земля — каталог непуст. Ловит «напечатал, но не записал».
+  # Первопричина починена в isMainModule(), но инструмент отдельный, ездит
+  # отдельно, и агент обязан не верить ему на слово.
+  local snap_json
+  snap_json="$("${NODE_BIN}" "${FD_SNAPSHOT_JS}" --out "${out}")" \
+    || die "fd-snapshot failed — platform snapshot not taken"
+  [[ "${snap_json}" == *'"ok":true'* ]] \
+    || die "fd-snapshot exited 0 but printed no result line — platform snapshot not taken"
+  [[ -n "$(ls -A "${out}" 2>/dev/null)" ]] \
+    || die "fd-snapshot left ${out} empty — platform snapshot not taken"
+}
+
+case "${INSTANCE}" in
+  sites)    gather_sites; gather_pg ;;
+  platform) gather_platform ;;
+esac
+
+# The credentials directory is excluded UNCONDITIONALLY, not inside the sites
+# branch: on a server with no projects yet, /etc/frostdeploy is still included
+# (Caddy/base-dirs), and CONF_DIR sits under it holding this instance's own
+# S3 key and repo password. They must never land in the repository they unlock,
+# fresh server or not.
+EXCLUDE_ARGS+=(--exclude "${CONF_DIR}")
+
+# Configured paths are ADDITIVE to the built-in ones — a conf file that
+# forgets a default must not be able to silently drop it. INCLUDE_PATHS goes
+# through the same existence filter as the built-ins: restic aborts the whole
+# run on a path it cannot stat. Both lists are space-separated, so a path with
+# a space in it is not expressible — deliberate, and the helper rejects one.
+#
+# ─── `set -f` вокруг обоих циклов (§6.17) ───────────────────────────────────
+#
+# Значения не закавычены НАМЕРЕННО: разбиение на слова — это и есть формат
+# обоих ключей. А вот раскрытие глобов — нет, и раньше оно происходило: до
+# `set -f` тут стоял только разбор PG_DATABASES, а эти два цикла оставались
+# голыми. Bash раскрывал `*` ПО ФАЙЛОВОЙ СИСТЕМЕ, и вместо шаблона restic
+# получал список каталогов, замороженный на момент прогона: проект, созданный
+# назавтра, под такой `--exclude` уже не попадал — при зелёном отчёте. Это не
+# экзотика: ровно такие строки панель и пишет (`EXCLUDE_PATHS` вида
+# `<root>/*/shared/tmp`), а свои встроенные исключения агент передаёт restic'у
+# как шаблоны — то есть панельные вели себя иначе, чем соседние строки того же
+# вызова. Восстанавливаем обратно сразу: `-f` глобален для оболочки.
+set -f
+# shellcheck disable=SC2086  # word splitting is the format of these two values
+for p in $(conf INCLUDE_PATHS ''); do
+  if [[ -e "${p}" ]]; then INCLUDE_ARGS+=("${p}"); fi
+done
+# shellcheck disable=SC2086
+for p in $(conf EXCLUDE_PATHS ''); do
+  EXCLUDE_ARGS+=(--exclude "${p}")
+done
+set +f
+
+# ─── Manifest, inside the snapshot ──────────────────────────────────────────
+MANIFEST="${STAGING}/manifest.json"
+{
+  printf '{"manifest_version":1,'
+  printf '"producer":{"product":"frostdeploy","component":"fd-backup"},'
+  printf '"scope":%s,' "$(json_str "${INSTANCE}")"
+  printf '"host":%s,' "$(json_str "$(hostname 2>/dev/null || echo unknown)")"
+  printf '"snapshot_at":%s,' "$(json_str "${STARTED_AT}")"
+  printf '"consistency":{"order":"db-then-files","service_paused":false},'
+  printf '"db":[%s],' "$(join_json ${DB_OK_JSON[@]+"${DB_OK_JSON[@]}"})"
+  printf '"db_failed":[%s],' "$(join_json ${DB_FAILED_JSON[@]+"${DB_FAILED_JSON[@]}"})"
+  # Task П6: managed Postgres dumps that made it into this snapshot. A restore
+  # needs to know they are there AND which project each belongs to — the file
+  # name alone would leave that to a naming convention.
+  printf '"pg":[%s],' "$(join_json ${PG_JSON[@]+"${PG_JSON[@]}"})"
+  printf '"users":[%s]}' "$(join_json ${USERS_JSON[@]+"${USERS_JSON[@]}"})"
+  printf '\n'
+} > "${MANIFEST}"
+
+INCLUDE_ARGS+=("${STAGING}")
+
+# ─── Repository ─────────────────────────────────────────────────────────────
+# `snapshots || init` instead of a separate provisioning step: the panel has no
+# repository password to lose, and a first run that fails because nobody ran
+# `restic init` is a failure mode with no upside.
+#
+# A failed init is NOT fatal here. `snapshots` also fails on a network blip or
+# an expired key, and then init fails with "config file already exists" — while
+# the repository is perfectly fine. Letting the backup below run means the exit
+# code (and the alert) comes from the operation that actually matters, with
+# restic's own diagnosis, instead of from a guess made one step earlier.
+if ! "${RESTIC_BIN}" --cache-dir "${CACHE_DIR}" snapshots --quiet >/dev/null 2>&1; then
+  log "repository not readable — trying restic init"
+  "${RESTIC_BIN}" --cache-dir "${CACHE_DIR}" init \
+    || warn "restic init failed — continuing to backup, its error is the authoritative one"
+fi
+
+# ─── Backup ─────────────────────────────────────────────────────────────────
+# Потолок времени живёт ЗДЕСЬ, а не в юните (аудит 2026-08-17): у юнита
+# стоял RuntimeMaxSec=3600, но для Type=oneshot systemd его ИГНОРИРУЕТ
+# («has no effect» в journal каждой ночи) — заявленного потолка не было, и
+# зависший upload держал бы flock вечно, а ночной таймер стартовал бы юнит,
+# который всё ещё activating. `timeout` даёт RC=124, который штатно попадает
+# в отчёт с причиной — вместо тихой вечной блокировки.
+MAX_BACKUP_SEC="${FD_BACKUP_MAX_SEC:-3600}"
+# coreutils timeout есть на каждом целевом хосте (Debian); на macOS-стенде его
+# может не быть — тогда бежим без потолка, это стендовая, не боевая ветка.
+TIMEOUT_CMD=()
+command -v timeout >/dev/null 2>&1 && TIMEOUT_CMD=(timeout --kill-after=60 "${MAX_BACKUP_SEC}")
+set +e
+${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} \
+  "${RESTIC_BIN}" --cache-dir "${CACHE_DIR}" backup \
+  --json \
+  --tag fd --tag "instance:${INSTANCE}" \
+  ${EXCLUDE_ARGS[@]+"${EXCLUDE_ARGS[@]}"} \
+  "${INCLUDE_ARGS[@]}" > "${RESTIC_JSON}"
+RC=$?
+set -e
+if [[ ${RC} -eq 124 ]]; then
+  WARNINGS+=("restic backup exceeded ${MAX_BACKUP_SEC}s and was killed")
+fi
+
+# restic --json emits NDJSON: a stream of status lines and exactly one summary.
+SUMMARY="null"
+if [[ -s "${RESTIC_JSON}" ]]; then
+  line="$(grep '"message_type":"summary"' "${RESTIC_JSON}" | tail -n 1 || true)"
+  if [[ -n "${line}" ]]; then SUMMARY="${line}"; fi
+fi
+
+# ─── Result ─────────────────────────────────────────────────────────────────
+# Consumed by the panel (stage 4). Not a secret: paths, counts and a bucket
+# name. The repository password and the S3 key never appear here.
+RESULT="${STATE_DIR}/last-${INSTANCE}.json"
+RESULT_TMP="${RESULT}.tmp.$$"
+WARN_JSON=()
+for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do WARN_JSON+=("$(json_str "${w}")"); done
+{
+  printf '{"instance":%s,' "$(json_str "${INSTANCE}")"
+  # 3 — «часть файлов не прочитана, снимок СОЗДАН» (документированный код
+  # restic). Прежнее ok=(RC==0) расходилось с панелью (isResticRunOk: 0||3)
+  # худшим образом: строка в БД зелёная и молчаливая, а юнит на хосте красный
+  # и OnFailure-алерт кричит — на штатной ситуации (аудит 2026-08-17).
+  printf '"ok":%s,' "$([[ ${RC} -eq 0 || ${RC} -eq 3 ]] && echo true || echo false)"
+  printf '"exit_code":%s,' "${RC}"
+  printf '"started_at":%s,' "$(json_str "${STARTED_AT}")"
+  printf '"finished_at":%s,' "$(json_str "$(now_utc)")"
+  printf '"db":[%s],' "$(join_json ${DB_OK_JSON[@]+"${DB_OK_JSON[@]}"})"
+  printf '"db_failed":[%s],' "$(join_json ${DB_FAILED_JSON[@]+"${DB_FAILED_JSON[@]}"})"
+  printf '"pg":[%s],' "$(join_json ${PG_JSON[@]+"${PG_JSON[@]}"})"
+  printf '"warnings":[%s],' "$(join_json ${WARN_JSON[@]+"${WARN_JSON[@]}"})"
+  printf '"restic_summary":%s}' "${SUMMARY}"
+  printf '\n'
+} > "${RESULT_TMP}"
+# Режим задаётся явно, а не наследуется от umask хоста: файл ЧИТАЕТ ПАНЕЛЬ, и
+# при 0600 она увидела бы «Permission denied» и нарисовала провал на успешном
+# прогоне (BKP-F8). Секрета здесь нет — пути, счётчики, предупреждения; от
+# посторонних его закрывает сам каталог (0750, группа панели).
+chmod 0644 "${RESULT_TMP}"
+mv -f "${RESULT_TMP}" "${RESULT}"
+
+if [[ ${RC} -ne 0 ]]; then
+  log "restic exited ${RC} — see journalctl -u fd-backup@${INSTANCE}"
+fi
+# Наружу 3 превращается в 0: снимок создан, предупреждение уже в отчёте, а
+# ненулевой выход дёргал бы OnFailure и красил юнит на штатной ситуации.
+[[ ${RC} -eq 3 ]] && exit 0
+exit "${RC}"

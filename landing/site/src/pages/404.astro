@@ -1,0 +1,36 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { NAV_MAIN } from '../config/nav';
+import { url } from '../lib/url';
+---
+{/* Переключателя языка тут нет намеренно: 404 отдаётся на ЛЮБОЙ адрес, и
+    «этой же страницы в другой локали» не существует — ссылка вела бы на
+    `/en/404/`, то есть снова на 404. */}
+<BaseLayout
+  title="Страница не найдена — 404"
+  description="Запрошенная страница не существует."
+  hreflangLocales={['ru']}
+  noindex
+>
+  <main class="section">
+    <div class="container-page flex min-h-[50vh] flex-col items-center justify-center text-center">
+      <p class="font-heading text-7xl font-bold text-accent md:text-9xl">404</p>
+      <h1 class="mt-4 text-2xl font-bold md:text-3xl">Страница не найдена</h1>
+      <p class="mt-3 max-w-md text-muted">
+        Возможно, страница была перемещена или удалена. Проверьте адрес или вернитесь на главную.
+      </p>
+      <a href={url('/')} class="btn btn-primary mt-8">На главную</a>
+
+      <nav class="mt-10 flex flex-wrap justify-center gap-4 text-sm text-muted">
+        {/* `url()` обязателен и здесь: 404 — единственная страница, на которую
+            посетитель попадает по чужой ссылке, и меню, уводящее с подпути на
+            корень домена, окончательно его теряет. */}
+        {NAV_MAIN.map((item) => (
+          <a href={url(item.href)} class="hover:text-accent">
+            {item.label}
+          </a>
+        ))}
+      </nav>
+    </div>
+  </main>
+</BaseLayout>

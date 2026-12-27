@@ -1,0 +1,290 @@
+---
+/**
+ * STATS — цифры-факты («12 лет», «1200+ проектов»). Данные из коллекции
+ * `stats` (src/content/home/stats.json), заголовки — `sections.stats`.
+ *
+ * ВАРИАНТЫ (`variant`) — только оформление, данные и `data-cms` одинаковые:
+ *   - `band`  (default) — контрастная полоса на токене `--color-ink`,
+ *               цифры — `--color-paper`, акцент — `--color-accent`;
+ *   - `cards` — светлая секция (`bg-surface`), каждая цифра в `.card`;
+ *   - `numbers` — раскладка прототипа v9 (`.nums`): три числа в ряд, каждое
+ *               над линейкой в 1px цвета `--color-ink` (не «волосок»: линия
+ *               здесь — часть типографики, а не разделитель плоскостей),
+ *               под числом пояснение. Ниже — строка стека (`stackItems`).
+ *               Заголовок слева, не по центру.
+ *
+ * СЧЁТЧИК. Целое `value` («1200») анимируется `<CountUp>` (0 → N при входе в
+ * кадр, reduced-motion — сразу итог; JS — только скрипт CountUp, он
+ * дедуплицируется Astro). Всё остальное («24/7», «от 3») печатается как есть.
+ * `suffix` рендерится ОТДЕЛЬНЫМ `<span>`, а не через проп CountUp: тогда
+ * textContent счётчика === `value` ровно, и на него можно повесить
+ * `data-cms="stats:<id>:value"` (одно поле — один элемент, CMS-BUILDING §5).
+ * Живая правка `value` в портале и анимация CountUp работают по одному узлу:
+ * анимация проигрывается один раз при появлении в кадре, дальше узел
+ * принадлежит редактору — итоговое значение после публикации берётся из
+ * пересобранного HTML, как и у любого другого поля.
+ *
+ * СТРОКА СТЕКА (`numbers`) — три пары «имя технологии + пояснение». Это не
+ * коллекция: под неё нет схемы, а значит и экрана в портале. Пока живёт
+ * пропом `stackItems` со значениями прототипа по умолчанию; когда клиенту
+ * понадобится править её самому — заводить коллекцию `stack` полным циклом
+ * AGENT-PLAYBOOK §5 и вешать `data-cms="stack:<id>:name|text"`. `data-cms`
+ * здесь намеренно нет: атрибут, указывающий на несуществующее поле, хуже,
+ * чем его отсутствие.
+ *
+ * ПОДЗАГОЛОВОК. В прототипе под заголовком блока есть лид-абзац, но в
+ * `sectionTextsSchema.stats` поля `subtitle` нет (только eyebrow + title).
+ * Проп `subtitle` печатается, только если его передали, и тогда получает
+ * `data-cms={cmsScope}.subtitle` — то есть заработает сам, как только поле
+ * появится в схеме. Хардкодить текст сюда нельзя (инвариант §0.1).
+ */
+import CountUp from '../ui/CountUp.astro';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry, tList } from '../../lib/i18n-content';
+
+/**
+ * ПОРЯДОК ЧИСЕЛ ЗНАЧИМ: «1 ГБ · 300 МБ · 2 ГБ» читается как шкала, а по
+ * алфавиту `id` превратилось бы в случайную последовательность. Порядок файла
+ * восстанавливает `tList()` (см. `lib/collections.ts`).
+ */
+const locale = localeFrom(Astro.currentLocale);
+const STATS = await tList(locale, 'stats');
+const T = (await tEntry(locale, 'sections')).stats;
+
+/** Пара строки стека: имя технологии (моноширинно) + что она делает. */
+export interface StackItem {
+  name: string;
+  text: string;
+}
+
+/** Строка стека прототипа v9, слайд 6. Имена технологий одинаковы во всех
+ *  языках, пояснения переводятся — обе половины в `i18n/ui.ts`. */
+const DEFAULT_STACK: StackItem[] = ui(localeFrom(Astro.currentLocale)).stack;
+
+interface Props {
+  eyebrow?: string;
+  title?: string;
+  /** Лид под заголовком. Печатается, только если передан — см. доккоммент. */
+  subtitle?: string;
+  /** `band` — контрастная полоса; `cards` — карточки; `numbers` — прототип v9. */
+  variant?: 'band' | 'cards' | 'numbers';
+  /** Строка стека под числами (только `numbers`). */
+  stackItems?: StackItem[];
+  /** Снять верхний отступ секции — когда блок идёт вплотную к предыдущему. */
+  tightTop?: boolean;
+  /** См. `cmsScope` у IntroSection — тот же механизм переопределения. */
+  cmsScope?: string;
+  /** `id` секции для якоря. */
+  id?: string;
+}
+const {
+  eyebrow = T.eyebrow,
+  title = T.title,
+  subtitle,
+  variant = 'band',
+  stackItems = DEFAULT_STACK,
+  tightTop = false,
+  cmsScope = 'sections::stats',
+  id = 'stats',
+} = Astro.props;
+
+const isCountable = (v: string) => /^\d{1,12}$/.test(v.trim());
+const isNumbers = variant === 'numbers';
+---
+<section
+  id={id}
+  class:list={[
+    'section',
+    tightTop && 'section--tight-top',
+    variant === 'band' && 'stats-band',
+    variant === 'cards' && 'bg-surface',
+  ]}
+>
+  <div class="container-page">
+    <div class:list={[isNumbers ? 'nums-head' : 'mx-auto max-w-2xl text-center']} data-reveal={isNumbers ? '' : undefined}>
+      <p class:list={['eyebrow', isNumbers ? 'nums-opt' : 'mb-3']} data-cms={`${cmsScope}.eyebrow`}>{eyebrow}</p>
+      <h2 class:list={[isNumbers ? 'nums-h2' : 'text-3xl font-bold md:text-4xl']} data-cms={`${cmsScope}.title`}>{title}</h2>
+      {subtitle && <p class:list={[isNumbers ? 'nums-lead' : 'mt-4 text-muted']} data-cms={`${cmsScope}.subtitle`}>{subtitle}</p>}
+    </div>
+
+    {
+      isNumbers ? (
+        <>
+          <dl class="nums" data-reveal style="transition-delay: 70ms">
+            {STATS.map((s) => (
+              <div class="nums-i">
+                <dd class="nums-v">
+                  {isCountable(s.value) ? (
+                    <CountUp to={Number(s.value.trim())} data-cms={`stats:${s.id}:value`} />
+                  ) : (
+                    <span data-cms={`stats:${s.id}:value`}>{s.value}</span>
+                  )}
+                  {s.suffix && <span data-cms={`stats:${s.id}:suffix`}>{s.suffix}</span>}
+                </dd>
+                <dt class="nums-l" data-cms={`stats:${s.id}:label`}>{s.label}</dt>
+              </div>
+            ))}
+          </dl>
+
+          <div class="stack" data-reveal style="transition-delay: 140ms">
+            {stackItems.map((item) => (
+              <span class="stack-i">
+                <b class="font-mono">{item.name}</b>
+                {item.text}
+              </span>
+            ))}
+          </div>
+        </>
+      ) : (
+        <dl class="mt-12 grid grid-cols-2 gap-6 lg:grid-cols-4">
+          {STATS.map((s) => (
+            <div class:list={['stat', variant === 'cards' ? 'card p-6' : 'stat-band-item']}>
+              <dd class="stat-value">
+                {isCountable(s.value) ? (
+                  <CountUp to={Number(s.value.trim())} data-cms={`stats:${s.id}:value`} />
+                ) : (
+                  <span data-cms={`stats:${s.id}:value`}>{s.value}</span>
+                )}
+                {s.suffix && <span class="stat-suffix" data-cms={`stats:${s.id}:suffix`}>{s.suffix}</span>}
+              </dd>
+              <dt class="stat-label" data-cms={`stats:${s.id}:label`}>{s.label}</dt>
+            </div>
+          ))}
+        </dl>
+      )
+    }
+  </div>
+</section>
+
+<style>
+  .stat {
+    display: flex;
+    flex-direction: column;
+    text-align: center;
+  }
+  /* dd перед dt — число сверху, подпись снизу; порядок в DOM тот же, что
+     визуальный, поэтому screen reader читает «1200+ — выполненных проектов». */
+  .stat-value {
+    margin: 0;
+    font-family: var(--font-heading);
+    font-size: clamp(2rem, 4.5vw, 3rem);
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  .stat-suffix {
+    color: var(--color-accent);
+  }
+  .stat-label {
+    margin-top: 0.5rem;
+    font-size: 0.875rem;
+    color: var(--color-muted);
+  }
+
+  /* ---- variant="band": контрастная полоса ---- */
+  .stats-band {
+    background: var(--color-ink);
+    color: var(--color-paper);
+  }
+  .stats-band .stat-label {
+    color: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  }
+  .stat-band-item {
+    padding: 1.5rem 1rem;
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--color-paper) 6%, transparent);
+  }
+
+  /* ══ variant="numbers" ══ Прототип v9, слайд 6 «Без Docker». ═══════════ */
+
+  .nums-head {
+    max-width: 46rem;
+  }
+  /* Надзаголовок блока в прототипе пустой, но `data-cms` на нём должен
+     остаться (см. FeaturesSection: то же решение и та же причина). */
+  .nums-opt:empty {
+    display: none;
+  }
+  .eyebrow.nums-opt {
+    margin-bottom: 0.75rem;
+  }
+  .nums-h2 {
+    margin: 0;
+    font-weight: 800;
+    font-size: clamp(1.85rem, 3.3vw, 2.9rem);
+    letter-spacing: -0.035em;
+    line-height: 1.03;
+  }
+  .nums-lead {
+    margin: 1.5rem 0 0;
+    color: var(--color-muted);
+    font-size: clamp(1.0625rem, 1.25vw, 1.28rem);
+    line-height: 1.62;
+  }
+
+  .nums {
+    margin: clamp(40px, 4.5vw, 64px) 0 0;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 32px;
+    align-items: start;
+  }
+  /* Прототип складывает числа в колонку ниже 720px. */
+  @media (min-width: 720px) {
+    .nums {
+      grid-template-columns: repeat(3, 1fr);
+      gap: clamp(40px, 5vw, 88px);
+    }
+  }
+  /* Линейка над числом — сплошная ink, не «волосок»: в прототипе она читается
+     как часть числа, а не как разделитель плоскостей. */
+  .nums-i {
+    border-top: 1px solid var(--color-ink);
+    padding-top: 24px;
+  }
+  .nums-v {
+    display: block;
+    margin: 0;
+    font-family: var(--font-heading);
+    font-weight: 800;
+    /* Шаг типографики прототипа. Верх 4rem проверен измерением: «300 МБ»
+       не переносится ни на одной из шести проверяемых ширин. */
+    font-size: clamp(2.4rem, 4.6vw, 4rem);
+    letter-spacing: -0.04em;
+    line-height: 1;
+    color: var(--color-ink);
+    white-space: nowrap;
+  }
+  .nums-l {
+    display: block;
+    margin-top: 12px;
+    color: var(--color-muted);
+    font-size: 1rem;
+    line-height: 1.65;
+    max-width: 30ch;
+  }
+
+  /* Строка стека: имя моноширинным, пояснение обычным. Отступ между ними —
+     margin у `b`, а НЕ пробел в разметке: при compressHTML пробел между
+     тегами схлопывается (AGENT-PLAYBOOK §10.16). */
+  .stack {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 28px;
+    margin-top: 64px;
+    align-items: baseline;
+  }
+  .stack-i {
+    color: var(--color-muted);
+    font-size: 0.9375rem;
+    line-height: 1.65;
+  }
+  .stack-i b {
+    font-weight: 500;
+    font-size: 1.0625rem;
+    color: var(--color-ink);
+    margin-right: 8px;
+  }
+</style>

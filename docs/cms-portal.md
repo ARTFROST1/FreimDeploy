@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # The client CMS portal
 
 An optional companion service. It gives the people whose sites you host a place to edit their own

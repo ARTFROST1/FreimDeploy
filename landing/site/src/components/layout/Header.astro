@@ -1,0 +1,835 @@
+---
+/**
+ * Шапка лендинга Freim Deploy — геометрия снята с landing/prototype-v9
+ * (`.nav`, `.menu`): марка + название слева, пять пунктов по центру, GitHub и
+ * кнопка демо справа, на узких экранах — бургер, разворачивающийся в
+ * полноэкранное меню со ступенчатым появлением пунктов.
+ *
+ * Фон у шапки появляется только после прокрутки (атрибут `data-stuck` на
+ * `#site-header`, ставит скрипт ниже) — на первом экране она прозрачная.
+ *
+ * Все внутренние адреса идут через `url()` (src/lib/url.ts): сайт отдаётся с
+ * подпутём, `href="/…"` руками сломается на боевом хосте.
+ */
+import { SITE } from '../../config/site';
+import { GITHUB, showStars } from '../../lib/github-stats';
+import { NAV_MAIN, PRIMARY_CTA } from '../../config/nav';
+import { getEntry } from 'astro:content';
+import { url } from '../../lib/url';
+import ContentImage from '../ui/ContentImage.astro';
+import GithubMark from '../ui/GithubMark.astro';
+import { LOCALES, LOCALE_LABEL, localeFrom, localePath, type Locale } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry } from '../../lib/i18n-content';
+
+interface Props {
+  /**
+   * Прячет шапку при скролле вниз, показывает при скролле вверх (портировано
+   * из Les-Mubles Header.astro:591-614). Дефолт false — стартер не навязывает
+   * эту механику всем сайтам: на коротких лендингах с шапкой-CTA она только
+   * мешает. Включать явно: `<Header autoHide />`.
+   */
+  autoHide?: boolean;
+  /**
+   * Подсвечивает текущий раздел меню при скролле по якорным ссылкам
+   * (Les-Mubles Header.astro:665-717). Дефолт false — у NAV_MAIN пункты по
+   * умолчанию ведут на отдельные страницы, там
+   * подсвечивать нечего; включайте на one-page-лендингах, где меню состоит
+   * из якорей `#section`.
+   */
+  scrollSpy?: boolean;
+}
+const { autoHide = false, scrollSpy = false } = Astro.props;
+
+// Client-editable labels; hrefs stay structural in NAV_MAIN/PRIMARY_CTA above.
+interface Props {
+  /** Локали, в которых существует ТЕКУЩАЯ страница. Правовые документы
+   *  передают одну — переключателю тогда некуда вести, и его не видно. */
+  locales?: readonly Locale[];
+  /** Путь страницы без языкового префикса — цель переключателя. */
+  path?: string;
+}
+const { locales = LOCALES, path = '/' } = Astro.props;
+
+const locale = localeFrom(Astro.currentLocale);
+const L = ui(locale);
+/** Куда ведёт переключатель: следующая доступная локаль этой же страницы. */
+const otherLocale = locales.find((code) => code !== locale);
+const NAV = await tEntry(locale, 'navigation');
+---
+<header
+  id="site-header"
+  class="hdr fixed inset-x-0 top-0 z-50"
+  data-auto-hide={String(autoHide)}
+  data-scroll-spy={String(scrollSpy)}
+>
+  <div class="hdr-row container-page" data-header-inner>
+    <a href={url('/')} class="hdr-brand" aria-label={SITE.name}>
+      <ContentImage src="brand/logo-dark.svg" alt="" class="hdr-mark" />
+      <span>{SITE.name}</span>
+    </a>
+
+    <!-- Desktop nav -->
+    <nav class="hdr-links" aria-label={L.navMain} data-hdr-nav>
+      {
+        NAV_MAIN.map((item) => (
+          <a href={url(item.href)}>
+            <span data-cms={`navigation::menu.${item.id}`}>{NAV.menu[item.id]}</span>
+          </a>
+        ))
+      }
+    </nav>
+
+    <div class="hdr-end">
+      {/* Документация — это раздел сайта, а не якорь на главной, поэтому она
+          стоит в правой группе рядом с GitHub, а не среди пунктов меню. */}
+      <a
+        class="hdr-ghost"
+        href={url(localePath(locale, '/docs/'))}
+        data-goal="docs_open"
+        data-goal-source="header"
+      >
+        {L.docsLink}
+      </a>
+
+      {otherLocale && (
+        <a
+          class="hdr-lang"
+          href={url(localePath(otherLocale, path))}
+          hreflang={otherLocale}
+          aria-label={L.switchLocale}
+        >
+          {LOCALE_LABEL[otherLocale]}
+        </a>
+      )}
+
+      {/* Звёзды появляются сами, когда их станет больше SITE.starsMin —
+          до порога бейджа нет вовсе (см. lib/github-stats.ts). */}
+      <a
+        class="hdr-gh"
+        href={SITE.repo}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={showStars() ? `GitHub — ${GITHUB.stars} звёзд` : 'GitHub'}
+        data-goal="github_click"
+        data-goal-source="header"
+      >
+        <GithubMark class="hdr-gh__mark" />
+        <span class="hdr-gh__label">GitHub</span>
+        {showStars() && <span class="hdr-stars">★ {GITHUB.stars}</span>}
+      </a>
+      <a
+        href={url(PRIMARY_CTA.href)}
+        class="btn btn-primary hdr-cta"
+        data-goal="cta_click"
+        data-goal-source="header"
+      >
+        <span data-cms="navigation::ctaLabel">{NAV.ctaLabel}</span>
+      </a>
+
+      <!-- Burger -->
+      <button
+        id="burger"
+        class="hdr-burger"
+        type="button"
+        aria-label={L.openMenu}
+        aria-expanded="false"
+        aria-controls="mobile-menu"
+      >
+        <span data-line></span>
+        <span data-line></span>
+      </button>
+    </div>
+  </div>
+
+</header>
+
+{/* Полноэкранное меню — СОСЕДОМ шапки, а не внутри неё, и это не стиль, а
+    единственный рабочий вариант. `position: fixed` считается от ближайшего
+    предка с `transform`, `filter` или `backdrop-filter`, а у шапки при
+    скролле появляется `backdrop-filter: blur(16px)` ([data-stuck]). Меню
+    внутри неё переставало быть полноэкранным ровно после сорока пикселей
+    прокрутки: `inset: 0` начинал означать «полоса шапки», и меню схлопывалось
+    в её 68 пикселей. У самого верха страницы всё работало — потому и
+    выглядело как «иногда работает, иногда нет».
+
+    Из-за этого же оно не может лежать под шапкой по z-index внутри неё:
+    теперь это соседний слой (z-40) под шапкой (z-50), поэтому кнопка-крестик
+    и марка остаются видимыми и кликабельными поверх меню. */}
+<div id="mobile-menu" class="hdr-menu">
+  <nav class="hdr-menu__nav" aria-label={L.navMobile}>
+    {
+      NAV_MAIN.map((item, i) => (
+        <a href={url(item.href)} style={`--d: ${60 + i * 50}ms`}>
+          <span data-cms={`navigation::menu.${item.id}`}>{NAV.menu[item.id]}</span>
+        </a>
+      ))
+    }
+    {/* Документация и переключатель языка в узкой шапке не помещаются
+        (`.hdr-ghost`, `.hdr-lang` скрыты) — без них меню было неполным. */}
+    <a
+      href={url(localePath(locale, '/docs/'))}
+      style={`--d: ${60 + NAV_MAIN.length * 50}ms`}
+      data-goal="docs_open"
+      data-goal-source="menu"
+    >
+      {L.docsLink}
+    </a>
+  </nav>
+  <a
+    href={url(PRIMARY_CTA.href)}
+    class="btn btn-primary hdr-menu__cta"
+    data-goal="cta_click"
+    data-goal-source="mobile-menu"
+  >
+    <span>{NAV.ctaLabel}</span>
+  </a>
+  <div class="hdr-menu__meta">
+    <a
+      class="hdr-menu__gh"
+      href={SITE.repo}
+      target="_blank"
+      rel="noopener noreferrer"
+      data-goal="github_click"
+      data-goal-source="menu"
+    >
+      <GithubMark class="hdr-gh__mark" />
+      GitHub
+    </a>
+    {otherLocale && (
+      <a href={url(localePath(otherLocale, path))} hreflang={otherLocale}>
+        {LOCALE_LABEL[otherLocale]}
+      </a>
+    )}
+  </div>
+</div>
+<!-- Spacer so fixed header never overlaps content. Height tracks --hdr-h
+     (synced from the header's real, measured height below) instead of a
+     hardcoded px guess — the burger→mobile-menu row and any future CMS
+     content that changes header height keep the spacer honest. -->
+<div aria-hidden="true" class="h-[var(--hdr-h,5rem)]"></div>
+
+<style>
+  /* ── Полоса шапки ──────────────────────────────────────────────────────
+     Рамка снизу есть всегда, но прозрачная: так высота шапки (а значит и
+     --hdr-h, и спейсер, и scroll-padding-top) не меняется в момент, когда
+     страница уезжает вверх и фон проявляется. */
+  .hdr {
+    border-bottom: 1px solid transparent;
+    transition: background-color 0.4s cubic-bezier(0.32, 0.72, 0, 1),
+      border-color 0.4s cubic-bezier(0.32, 0.72, 0, 1), transform 0.3s ease;
+  }
+  .hdr[data-stuck='true'] {
+    background: color-mix(in srgb, var(--color-paper) 85%, transparent);
+    /* Только стандартное свойство: при дублировании с -webkit-версией
+       Lightning CSS оставляет в бандле ОДНУ из двух строк и в Chrome
+       размытие пропадает. Префикс, если он нужен целевым браузерам,
+       допишет сам сборщик. */
+    backdrop-filter: blur(16px);
+    border-bottom-color: var(--color-line);
+  }
+
+  .hdr-row {
+    position: relative;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 28px;
+    height: 68px;
+  }
+
+  .hdr-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 11px;
+    flex: none;
+    font-family: var(--font-heading);
+    font-weight: 800;
+    font-size: 1.0625rem;
+    letter-spacing: -0.02em;
+    color: var(--color-ink);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .hdr-brand :global(.hdr-mark) {
+    display: block;
+    width: 26px;
+    height: 26px;
+    flex: none;
+  }
+
+  /* Пункты меню центрируются в остатке между маркой и правым блоком —
+     ровно как `margin-inline: auto` у .nav__links в прототипе. */
+  .hdr-links {
+    display: flex;
+    gap: 26px;
+    margin-inline: auto;
+  }
+  .hdr-links a {
+    color: var(--color-muted);
+    text-decoration: none;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    transition: color 0.3s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-links a:hover {
+    color: var(--color-ink);
+  }
+
+  .hdr-end {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+  }
+  /* Кнопка GitHub: знак есть всегда, подпись — только когда шапка широкая.
+     На узких экранах знак узнаётся сам, а слово «GitHub» съедает место у
+     бургера (см. медиазапрос 479px ниже). */
+  .hdr-gh {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+    padding: 7px 10px;
+    border-radius: 999px;
+    color: var(--color-ink);
+    text-decoration: none;
+    transition: background-color 0.25s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-gh:hover {
+    background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+  }
+  .hdr-gh__mark {
+    display: block;
+    width: 19px;
+    height: 19px;
+    flex: none;
+  }
+  .hdr-gh__label {
+    font-size: 0.9375rem;
+    font-weight: 500;
+  }
+
+  .hdr-ghost {
+    color: var(--color-muted);
+    text-decoration: none;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    transition: color 0.3s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-stars {
+    margin-left: 6px;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-muted);
+  }
+  /* Переключатель языка — такой же «призрак», как ссылка на GitHub: это
+     служебное действие, и выглядеть оно должно тише кнопки демо. */
+  .hdr-lang {
+    padding: 0 10px;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--color-muted);
+    transition: color 0.2s ease;
+  }
+  .hdr-lang:hover {
+    color: var(--color-ink);
+  }
+  .hdr-ghost:hover {
+    color: var(--color-ink);
+  }
+
+  /* Кнопка шапки — «малый» размер прототипа (.btn--sm). Стартерный .btn ниже
+     и легче; пока это не уехало в global.css — локально, см. отчёт. */
+  .hdr-end :global(.hdr-cta) {
+    height: 42px;
+    padding: 0 18px;
+    font-size: 0.9375rem;
+    font-weight: 700;
+    line-height: 1;
+    white-space: nowrap;
+    border: 1px solid var(--color-accent);
+  }
+
+  /* ── Бургер ───────────────────────────────────────────────────────────── */
+  .hdr-burger {
+    display: none;
+    position: relative;
+    width: 42px;
+    height: 42px;
+    flex: none;
+    border: 1px solid var(--color-line-strong);
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--color-ink);
+    cursor: pointer;
+  }
+  .hdr-burger span {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 16px;
+    height: 1.6px;
+    background: currentColor;
+    border-radius: 2px;
+    transition: rotate 0.45s cubic-bezier(0.32, 0.72, 0, 1),
+      translate 0.45s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-burger span:first-child {
+    translate: -50% calc(-50% - 3px);
+  }
+  .hdr-burger span:last-child {
+    translate: -50% calc(-50% + 2px);
+  }
+  .hdr-burger[aria-expanded='true'] span:first-child {
+    translate: -50% -50%;
+    rotate: 45deg;
+  }
+  .hdr-burger[aria-expanded='true'] span:last-child {
+    translate: -50% -50%;
+    rotate: -45deg;
+  }
+
+  /* ── Полноэкранное меню ───────────────────────────────────────────────── */
+  .hdr-menu {
+    position: fixed;
+    inset: 0;
+    /* Под шапкой (z-50), над содержимым страницы: полоса с маркой и крестиком
+       обязана остаться видимой и кликабельной поверх открытого меню. */
+    z-index: 40;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 6px;
+    background: color-mix(in srgb, var(--color-paper) 96%, transparent);
+    backdrop-filter: blur(20px);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.4s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s 0.4s;
+  }
+  .hdr-menu[data-open] {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 0.4s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-menu__nav {
+    display: grid;
+    justify-items: center;
+    gap: 6px;
+  }
+  .hdr-menu__nav a {
+    font-family: var(--font-heading);
+    font-weight: 800;
+    font-size: clamp(1.7rem, 6vw, 2.4rem);
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    color: var(--color-ink);
+    text-decoration: none;
+    padding: 10px 18px;
+    opacity: 0;
+    translate: 0 20px;
+    transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1),
+      translate 0.5s cubic-bezier(0.16, 1, 0.3, 1),
+      color 0.3s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hdr-menu__nav a:hover {
+    color: var(--color-muted);
+  }
+  .hdr-menu[data-open] .hdr-menu__nav a {
+    opacity: 1;
+    translate: 0 0;
+    transition-delay: var(--d, 0ms);
+  }
+  .hdr-menu__meta {
+    display: flex;
+    gap: 24px;
+    margin-top: 2rem;
+    opacity: 0;
+    transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1) 0.3s;
+  }
+  .hdr-menu[data-open] .hdr-menu__meta {
+    opacity: 1;
+  }
+  .hdr-menu__meta a {
+    font-weight: 600;
+    font-size: 1rem;
+    color: var(--color-muted);
+    text-decoration: none;
+    padding: 8px 4px;
+  }
+  .hdr-menu__gh {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  /* CTA в меню — тот же, что в полосе. Он тут не «на всякий случай»: на
+     экранах уже 340px в полосе его нет вовсе (места хватает только марке и
+     бургеру), и меню остаётся единственным местом, откуда открывают демо. */
+  .hdr-menu__cta {
+    margin-top: 22px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hdr-menu,
+    .hdr-menu__nav a,
+    .hdr-menu__meta {
+      transition: none;
+    }
+    .hdr-menu__nav a {
+      opacity: 1;
+      translate: none;
+    }
+  }
+
+  /* Порог прототипа: до 1100px меню сворачивается в бургер. Подпись у кнопки
+     GitHub тоже уходит — остаётся знак. */
+  @media (max-width: 1099px) {
+    .hdr-links,
+    .hdr-ghost,
+    .hdr-gh__label,
+    .hdr-stars {
+      display: none;
+    }
+    .hdr-gh {
+      padding: 7px;
+    }
+    /* Центрирующие авто-поля держатся на меню (`.hdr-links`), а оно тут
+       скрыто — без этого правая группа прижималась бы к марке, оставляя
+       пустую половину экрана справа. */
+    .hdr-end {
+      margin-left: auto;
+    }
+    .hdr-burger {
+      display: block;
+    }
+  }
+  @media (min-width: 1100px) {
+    .hdr-menu {
+      display: none;
+    }
+  }
+
+  /* Телефон. Зазоров прототипа (28 между блоками ряда и 18 внутри правого)
+     тут нет места, но одних зазоров мало: на 390px правая группа всё равно
+     выходила за экран, и БУРГЕР ОКАЗЫВАЛСЯ ЗА КРАЕМ — меню было не открыть
+     вовсе, потому что кнопки не существовало на экране.
+     Поэтому на телефоне в полосе остаётся только то, чему там место:
+     марка, CTA и бургер. Переключатель языка и GitHub переезжают в меню —
+     оба там есть. */
+  @media (max-width: 479px) {
+    .hdr-row {
+      gap: 10px;
+    }
+    .hdr-end {
+      gap: 6px;
+    }
+    .hdr-lang,
+    .hdr-gh {
+      display: none;
+    }
+    /* CTA ужимается, а не исчезает: это главное действие страницы. */
+    .hdr-cta {
+      padding: 0 14px;
+      font-size: 0.875rem;
+    }
+  }
+
+  /* Самые узкие телефоны (360px и уже). Марка + CTA + бургер в прежних
+     размерах дают 384px при 360 доступных — и за край снова уезжает бургер.
+     Ужимаем ВСЁ понемногу, а не выкидываем что-то целиком: на этой ширине
+     каждый из трёх элементов нужен. */
+  /* Ещё уже (320px, старые iPhone SE): в полосе остаются марка и бургер,
+     CTA открывается из меню. */
+  @media (max-width: 339px) {
+    .hdr-cta {
+      display: none;
+    }
+  }
+
+  @media (max-width: 389px) {
+    .hdr-row {
+      padding-inline: 14px;
+    }
+    .hdr-brand {
+      gap: 8px;
+      font-size: 1rem;
+    }
+    .hdr-brand :global(.hdr-mark) {
+      width: 22px;
+      height: 22px;
+    }
+    .hdr-cta {
+      padding: 0 12px;
+      font-size: 0.8125rem;
+    }
+  }
+
+  /* Автоскрытие (проп autoHide) — контракт: скрипт ниже всегда ставит класс
+     `hdr-away` на #site-header, когда механика включена и условия совпали;
+     что он красит — решает CSS. Дефолт ниже просто уводит шапку вверх;
+     переопределите здесь или в global.css, если нужен другой эффект. */
+  #site-header.hdr-away {
+    transform: translateY(-100%);
+  }
+
+  /* Скролл-спай (проп scrollSpy) — минимальная подсветка текущего пункта
+     меню; переопределяйте под свой дизайн при необходимости. */
+  #site-header nav a.is-current,
+  #mobile-menu a.is-current {
+    color: var(--color-accent);
+  }
+</style>
+
+<!--
+  Канон "бандл по умолчанию, is:inline — только для verbatim" (PERFORMANCE.md
+  §8): здесь остаётся ТОЛЬКО то, что обязано отработать до первой отрисовки
+  — класс `no-hero` на <html> и первичная установка `--hdr-h` (от неё зависит
+  `scroll-padding-top`, высота спейсера под шапкой и верхнее поле hero;
+  затяни расчёт — страница дёрнется). Всё остальное (бургер/меню, фон при
+  скролле, автоскрытие, скролл-спай) — в обычном (бандлируемом,
+  типизируемом) `<script>` ниже: оно не влияет на первый кадр, а инлайн-
+  версия этой логики на Les-Mubles раздувала HTML-документ каталога до 37%
+  его сжатого веса.
+
+  Дожидаемся DOMContentLoaded (а не вызываем синхронно в момент парсинга):
+  на страницах, где hero лежит в разметке НИЖЕ Header (обычный порядок —
+  <Header/> первым), парсер в момент выполнения этого тега ещё не дошёл до
+  hero — `document.querySelector('#hero, ...')` вернул бы false для страниц,
+  где hero есть. DOMContentLoaded гарантирует, что весь документ уже
+  распарсен; astro:page-load даёт то же самое после SPA-свопа (там весь
+  новый <body>, включая hero, уже на месте целиком).
+-->
+<script is:inline>
+  (function () {
+    function syncBeforePaint() {
+      var header = document.getElementById('site-header');
+      if (!header) return;
+      var hasHero = !!document.querySelector('#hero, .hero, [data-hero]');
+      document.documentElement.classList.toggle('no-hero', !hasHero);
+      var h = header.getBoundingClientRect().height;
+      document.documentElement.style.setProperty('--hdr-h', Math.round(h) + 'px');
+    }
+    document.addEventListener('DOMContentLoaded', syncBeforePaint);
+    document.addEventListener('astro:page-load', syncBeforePaint);
+  })();
+</script>
+
+<script>
+  // Не-критичная для первого кадра механика шапки: бургер/полноэкранное меню,
+  // фон при скролле (`data-stuck`), автоскрытие (autoHide) и скролл-спай
+  // (scrollSpy). Пропы читаются из data-атрибутов на #site-header (define:vars
+  // требует is:inline — см. MobileStickyCTA.astro, тот же приём с
+  // data-hero-selector), а не из замыкания, потому что этот файл — общий
+  // бандл-чанк на все страницы, а не встроенный в каждый документ текст.
+  //
+  // SPA-safe по канону animations-motion.md §2:
+  //   A. document-уровневые синглтоны — обёрнуты repoint-паттерном ниже
+  //      (не одноразовым guard-флагом: тело замыкает пер-страничные узлы).
+  //   B. пер-страничная привязка (бургер/меню) — на каждую навигацию,
+  //      гард на самом узле (`dataset.bound`), т.к. узел всегда свежий
+  //      после свапа <body>.
+  //   C. таймеры/обсерверы — снимаются перед перевзведением.
+  // Модуль (в отличие от is:inline) выполняется один раз за жизнь вкладки,
+  // поэтому module-scope переменные ниже (аналог MobileStickyCTA.astro)
+  // переживают SPA-навигации без доп. guard-флагов на window.
+
+  let scrollHandler: (() => void) | null = null;
+  let resizeHandler: (() => void) | null = null;
+  let outsideClickHandler: ((e: MouseEvent) => void) | null = null;
+  let keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  let spyObserver: IntersectionObserver | null = null;
+
+  function teardownHeaderListeners(): void {
+    if (scrollHandler) {
+      window.removeEventListener('scroll', scrollHandler);
+      scrollHandler = null;
+    }
+    if (resizeHandler) {
+      window.removeEventListener('resize', resizeHandler);
+      resizeHandler = null;
+    }
+    if (outsideClickHandler) {
+      document.removeEventListener('click', outsideClickHandler);
+      outsideClickHandler = null;
+    }
+    if (keyHandler) {
+      document.removeEventListener('keydown', keyHandler);
+      keyHandler = null;
+    }
+    if (spyObserver) {
+      spyObserver.disconnect();
+      spyObserver = null;
+    }
+  }
+  // ClientRouter меняет <body> целиком — без явной чистки перед следующей
+  // навигацией scroll/resize-слушатели и IntersectionObserver держали бы
+  // замыкание на узлы уходящей страницы (см. MobileStickyCTA.astro).
+  document.addEventListener('astro:before-swap', teardownHeaderListeners);
+
+  function syncHdrH(header: HTMLElement): void {
+    var h = header.getBoundingClientRect().height;
+    document.documentElement.style.setProperty('--hdr-h', Math.round(h) + 'px');
+  }
+
+  function initHeaderBehavior(): void {
+    const header = document.getElementById('site-header');
+    const burger = document.getElementById('burger');
+    const menu = document.getElementById('mobile-menu');
+    if (!header || !burger || !menu) return;
+
+    const autoHide = header.dataset.autoHide === 'true';
+    const scrollSpy = header.dataset.scrollSpy === 'true';
+
+    // Снимаем всё, что осталось от предыдущей страницы (window-слушатели,
+    // click-вовне, spy-обсёрвер), ДО того как заведём новые — иначе ниже
+    // мы тут же затёрли бы только что созданный outsideClickHandler.
+    teardownHeaderListeners();
+
+    // Бургер/меню — гард на самом узле: узел всегда свежий после SPA-свопа,
+    // поэтому "уже привязано" не переживает навигацию само по себе, но
+    // подавляет двойную привязку в рамках одной страницы. Крестик рисует
+    // CSS по [aria-expanded] — из JS никакие стили не пишем.
+    // Состояние меню читается из DOM (aria-expanded), а не из переменной
+    // замыкания: initHeaderBehavior вызывается и на DOMContentLoaded, и на
+    // astro:page-load, клик по бургеру привязан один раз (dataset.bound) и
+    // навсегда замыкает ПЕРВОЕ поколение функции, а Escape/клик-вовне
+    // перевзводятся каждый раз и жили бы уже в следующем. С флагом в
+    // замыкании они видели бы `open === false` у открытого меню и молча не
+    // закрывали его.
+    const isOpen = (): boolean => burger!.getAttribute('aria-expanded') === 'true';
+    function set(open: boolean): void {
+      burger!.setAttribute('aria-expanded', String(open));
+      if (open) menu!.setAttribute('data-open', '');
+      else menu!.removeAttribute('data-open');
+      // Контракт: пока меню открыто, на <body> висит `menu-open`. Подписан
+      // остров `MobileStickyCTA` (прячется, чтобы не спорить за внимание с
+      // открытым меню — см. его doc-comment); `CookieConsent` — сознательно
+      // нет: баннер и открытое меню друг другу не конфликтуют по месту на
+      // экране. Любой новый компонент может опереться на этот класс так же;
+      // ниже на нём же держится блокировка автоскрытия шапки (в открытом
+      // меню видна сама шапка с крестиком — она обязана быть на месте).
+      document.body.classList.toggle('menu-open', open);
+      document.body.style.overflow = open ? 'hidden' : '';
+      if (open) header!.classList.remove('hdr-away');
+    }
+
+    if (!burger.dataset.bound) {
+      burger.dataset.bound = '1';
+      burger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        set(!isOpen());
+      });
+      menu.querySelectorAll('a').forEach((a) => {
+        a.addEventListener('click', () => set(false));
+      });
+    }
+
+    // Клик вовне и Escape закрывают меню — document-уровневые слушатели.
+    // Старые (с прошлой страницы) уже сняты вызовом teardownHeaderListeners()
+    // выше; без этого repoint'а на каждой SPA-навигации копился бы ещё один
+    // такой обработчик, замыкающий давно отсоединённые header/open/set
+    // (унаследованный гард `burger.dataset.bound` от этой утечки не защищал:
+    // он про сам burger-узел, а не про document-уровневый слушатель).
+    outsideClickHandler = (e) => {
+      if (!isOpen()) return;
+      const t = e.target as HTMLElement;
+      // Открытое меню занимает весь экран, и «вовне» по геометрии больше не
+      // существует. Поэтому закрываем по смыслу: тап мимо ссылки — это «не
+      // хочу никуда идти». Полоса шапки исключена — там свои кнопки (крестик,
+      // марка, CTA), и они отрабатывают сами.
+      if (!header.contains(t) && !t.closest?.('a')) set(false);
+    };
+    document.addEventListener('click', outsideClickHandler);
+    keyHandler = (e) => {
+      if (e.key === 'Escape' && isOpen()) set(false);
+    };
+    document.addEventListener('keydown', keyHandler);
+
+    // Автоскрытие при скролле вниз (LM Header.astro:591-614): аккумулятор
+    // направления с порогом 6px гасит дрожание от микро-движений пальца
+    // (простое сравнение dy>0 так не умеет); ниже 240px (первый экран и его
+    // окрестности) шапка не прячется — иначе мигала бы в самом начале
+    // страницы. Полностью за пропом autoHide — дефолт false, поведение
+    // стартера не меняется.
+    let lastY = window.scrollY;
+    let accum = 0;
+    function setAway(on: boolean): void {
+      if (on && document.body.classList.contains('menu-open')) return;
+      header!.classList.toggle('hdr-away', on);
+    }
+    function onScrollAway(): void {
+      const y = window.scrollY;
+      const dy = y - lastY;
+      lastY = y;
+      if (y < 240) {
+        accum = 0;
+        setAway(false);
+        return;
+      }
+      accum = (accum > 0 && dy > 0) || (accum < 0 && dy < 0) ? accum + dy : dy;
+      if (accum > 6) setAway(true);
+      else if (accum < -6) setAway(false);
+    }
+
+    // Фон шапки появляется, когда страница ушла вверх на 40px — тот же порог,
+    // что у sentinel-наблюдателя прототипа (маркер высотой 40px у верха
+    // документа). Красит CSS по [data-stuck], JS только ставит атрибут.
+    scrollHandler = () => {
+      header.dataset.stuck = String(window.scrollY > 40);
+      if (autoHide) onScrollAway();
+    };
+    window.addEventListener('scroll', scrollHandler, { passive: true });
+    scrollHandler();
+
+    resizeHandler = () => syncHdrH(header);
+    window.addEventListener('resize', resizeHandler, { passive: true });
+
+    // Скролл-спай (LM Header.astro:665-717) — подсвечивает пункт меню
+    // (шапка + мобильное меню), чей якорь ближе всего к верху под фикс-
+    // хедером. За пропом scrollSpy — по умолчанию выключен.
+    if (scrollSpy && typeof IntersectionObserver !== 'undefined') {
+      const navLinks = Array.from(
+        document.querySelectorAll<HTMLAnchorElement>(
+          '[data-hdr-nav] a[href*="#"], #mobile-menu a[href*="#"]',
+        ),
+      );
+      const idToSection: Record<string, HTMLElement> = {};
+      const ids: string[] = [];
+      navLinks.forEach((a) => {
+        const id = (a.getAttribute('href') || '').split('#')[1];
+        if (!id || idToSection[id]) return;
+        const el = document.getElementById(id);
+        if (el) {
+          idToSection[id] = el;
+          ids.push(id);
+        }
+      });
+      if (ids.length) {
+        function setCurrent(id: string): void {
+          navLinks.forEach((a) => {
+            const linkId = (a.getAttribute('href') || '').split('#')[1];
+            const isCurrent = linkId === id;
+            a.classList.toggle('is-current', isCurrent);
+            if (isCurrent) a.setAttribute('aria-current', 'true');
+            else a.removeAttribute('aria-current');
+          });
+        }
+        const hdrH = header.getBoundingClientRect().height;
+        spyObserver = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (entry.isIntersecting) setCurrent(entry.target.id);
+            });
+          },
+          { rootMargin: '-' + Math.round(hdrH + 8) + 'px 0px -70% 0px', threshold: 0 },
+        );
+        ids.forEach((id) => spyObserver!.observe(idToSection[id]!));
+      }
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initHeaderBehavior, { once: true });
+  } else {
+    initHeaderBehavior();
+  }
+  document.addEventListener('astro:page-load', initHeaderBehavior);
+</script>

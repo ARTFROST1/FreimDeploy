@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `deploy_target` text;

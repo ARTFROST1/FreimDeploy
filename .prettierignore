@@ -1,0 +1,14 @@
+dist/
+node_modules/
+*.md
+pnpm-lock.yaml
+_research/
+landing/site/
+doc/
+coverage/
+*.db
+*.db-wal
+*.db-shm
+
+# симлинк на AGENTS.md — prettier не умеет symlink
+CLAUDE.md

@@ -1,0 +1,28 @@
+packages:
+  - 'packages/*'
+  - 'server'
+  - 'ui'
+  - 'client-portal'
+  - 'client-portal/frontend'
+  - 'build/runtime-package'
+
+injectWorkspacePackages: true
+
+# Dependency build scripts are configured in package.json under
+# `pnpm.onlyBuiltDependencies` — NOT here.
+#
+# This file used to carry `allowBuilds: {better-sqlite3: false, esbuild: false}`.
+# pnpm has no such key, so it was silently ignored and both packages' build
+# scripts ran regardless — better-sqlite3's compiled .node binding is the proof,
+# it cannot exist without them. The block read as a control that blocked
+# lifecycle scripts while doing nothing whatsoever, which is worse than having no
+# setting: an audit of this file would conclude the exact opposite of the truth.
+# It also directly contradicted package.json, which allowlists the same two.
+#
+# The real posture, and the one we want: pnpm 10 refuses dependency lifecycle
+# scripts by DEFAULT, and `onlyBuiltDependencies` is the explicit allowlist. Both
+# entries there are unavoidable — better-sqlite3 compiles a native binding,
+# esbuild fetches its platform binary — and every other package in the tree stays
+# blocked without being named.
+#
+# Do not re-add a key here without checking that `pnpm install` honours it.

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Narrow root-owned systemctl bridge for the panel. sudoers argument globs are
+# not a parser: `fd-*` also matches spaces and slashes in sudo's joined argv.
+# Keep the grant on this helper and validate the original argv here instead.
+set -euo pipefail
+
+die() { echo "fd-systemctl: $1" >&2; exit 1; }
+
+[[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+[[ $# -eq 2 ]] || die "usage: fd-systemctl <start|stop|restart|enable|disable> <fd-unit>"
+
+verb="$1"
+unit="$2"
+
+case "${verb}" in
+  start|stop|restart|enable|disable) ;;
+  *) die "unsupported verb: ${verb}" ;;
+esac
+
+# One unit name, never a path, option, glob, whitespace-separated list, or a
+# second argv hidden behind sudoers' trailing `*`. Both explicit suffixes and
+# systemctl's conventional suffix-less service/timer names are accepted.
+[[ "${unit}" =~ ^fd-[a-z0-9][a-z0-9@.-]*[a-z0-9]$ ]] \
+  || die "invalid unit name: ${unit}"
+[[ "${unit}" != *..* && "${unit}" != *./* && "${unit}" != *\\* ]] \
+  || die "invalid unit name: ${unit}"
+
+args=("${verb}" "${unit}")
+if [[ "${verb}" == "start" && "${unit}" == "fd-selfupdate.service" ]]; then
+  args+=(--no-block)
+fi
+
+exec /usr/bin/systemctl "${args[@]}"

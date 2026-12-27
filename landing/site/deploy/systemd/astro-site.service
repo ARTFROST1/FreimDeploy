@@ -1,0 +1,33 @@
+# ============================================================================
+#  systemd-юнит для Astro SSR (только MODE=ssr).
+#  Установка:
+#    sed 's/{SITE_NAME}/mysite/g; s/{PORT}/4322/g' astro-site.service \
+#      | sudo tee /etc/systemd/system/mysite.service
+#    sudo systemctl daemon-reload && sudo systemctl enable --now mysite
+#
+#  Плейсхолдеры: {SITE_NAME}, {PORT}
+# ============================================================================
+[Unit]
+Description=Astro SSR — {SITE_NAME}
+After=network.target
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+WorkingDirectory=/var/www/{SITE_NAME}
+EnvironmentFile=/var/www/{SITE_NAME}/.env
+Environment=HOST=127.0.0.1
+Environment=PORT={PORT}
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node dist/server/entry.mjs
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={SITE_NAME}
+LimitNOFILE=65535
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

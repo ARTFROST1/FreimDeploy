@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Редактор сайта</title>
+
+    <!-- Первая краска темы — зеркало `ui/index.html`, отличается ровно
+         дефолтом: портал по умолчанию СВЕТЛЫЙ (`initTheme('light')` в
+         `src/main.tsx`), панель — тёмная. Здесь класса на `<html>` не стояло
+         вовсе, поэтому вспышку ловил ровно обратный случай: клиент, выбравший
+         тёмную тему, получал белый кадр до исполнения `main.tsx`. Ключ
+         `fd-theme` общий с панелью — стор темы живёт в общем `@fd/uikit`. -->
+    <script>
+      (function () {
+        try {
+          var stored = window.localStorage.getItem('fd-theme');
+          var theme =
+            stored === 'dark' || stored === 'light' || stored === 'system' ? stored : 'light';
+          var dark =
+            theme === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+              : theme === 'dark';
+          document.documentElement.classList.toggle('dark', dark);
+        } catch (e) {
+          /* светлая — дефолт портала, класс не нужен */
+        }
+      })();
+    </script>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      button {
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

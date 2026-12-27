@@ -1,0 +1,358 @@
+---
+/**
+ * Split-кнопка «Скопировать для AI»: слева действие в один клик, справа
+ * стрелка со списком вариантов.
+ *
+ * ЗАЧЕМ SPLIT, А НЕ ПРОСТО МЕНЮ. Девять из десяти посетителей хотят ровно
+ * одного — забрать промпт и уйти в своего агента. Обычное выпадающее меню
+ * ставит между ними и результатом лишний клик и лишний выбор. Здесь главное
+ * действие нажимается сразу, а выбор («а у меня чат в браузере», «дайте файл»)
+ * прячется под стрелку и не мешает большинству.
+ *
+ * ПОЧЕМУ КОМПОНЕНТ, А НЕ ДВЕ КОПИИ РАЗМЕТКИ. Кнопка стоит в двух местах
+ * страницы — в первом экране и в блоке установки — и оба раза кладёт в буфер
+ * один и тот же текст. Копия разметки означала бы, что правка промпта в одном
+ * месте молча расходится с другим.
+ *
+ * ДОСТУПНОСТЬ. Стрелка — `aria-haspopup="menu"` + `aria-expanded`, список —
+ * `role="menu"`; Escape закрывает и ВОЗВРАЩАЕТ фокус на стрелку (иначе он
+ * улетает в начало документа), клик вне закрывает, стрелки вверх/вниз ходят по
+ * пунктам. Меню держится на `hidden`, а не на `display` из класса, — так его
+ * содержимое выпадает и из последовательности табуляции, а не только из
+ * картинки (см. запрет в описании Artifact: `[hidden]` уважают все читалки).
+ */
+import { url } from '../../lib/url';
+import { AI_FILES } from '../../config/ai-prompts';
+import type { AiPromptKind } from '../../config/ai-prompts';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+
+interface Props {
+  /** Что копирует ГЛАВНАЯ кнопка (пункты меню доступны всегда оба). */
+  primary?: AiPromptKind;
+  /** Подпись главной кнопки. */
+  label?: string;
+  /** `sm` — компактный вариант для блока установки. */
+  size?: 'md' | 'sm';
+  /** С какого края разворачивается меню. `end` — вправо-вниз от правого края
+   *  (первый экран: кнопка стоит у правого края контейнера, меню, растущее
+   *  вправо, вылезло бы за страницу). */
+  align?: 'start' | 'end';
+  /** Уникальный id меню — нужен для `aria-controls`, когда кнопок на странице
+   *  несколько. */
+  id: string;
+  /** Источник для целей аналитики (`data-goal-source`). */
+  source?: string;
+  /** Ключ `data-cms` для подписи главной кнопки. Передаётся там, где подпись
+   *  приходит из контента и клиент правит её в портале. */
+  labelCms?: string;
+}
+
+const locale = localeFrom(Astro.currentLocale);
+const L = ui(locale);
+/** Подписи пунктов меню — из общего словаря интерфейса. */
+const MENU: Record<AiPromptKind, { title: string; sub: string }> = {
+  terminal: { title: L.promptTerminalTitle, sub: L.promptTerminalSub },
+  chat: { title: L.promptChatTitle, sub: L.promptChatSub },
+};
+
+const {
+  primary = 'terminal',
+  label = L.copyForAi,
+  size = 'md',
+  align = 'end',
+  id,
+  source = 'hero',
+  labelCms,
+} = Astro.props;
+
+const btnSize = size === 'sm' ? 'btn-sm' : '';
+/** Порядок пунктов: сначала оба промпта, потом файлы. Первым идёт вариант,
+ *  которого НЕТ на главной кнопке, — повторять её действие первой строкой
+ *  меню значит тратить самую заметную позицию списка впустую. */
+const kinds: AiPromptKind[] = primary === 'terminal' ? ['chat', 'terminal'] : ['terminal', 'chat'];
+---
+
+<div class="split" data-ai-split data-align={align}>
+  <button
+    type="button"
+    class:list={['btn btn-outline split__main', btnSize]}
+    data-ai-copy={primary}
+    data-label-idle={label}
+    data-label-done={L.copyDone}
+    data-goal="ai_prompt_copy"
+    data-goal-source={source}
+    data-cms={labelCms}
+  >
+    {label}
+  </button>
+
+  <button
+    type="button"
+    class:list={['btn btn-outline split__more', btnSize]}
+    aria-haspopup="menu"
+    aria-expanded="false"
+    aria-controls={id}
+    data-ai-toggle
+  >
+    <span class="sr-only">{L.moreOptions}</span>
+    <svg
+      class="split__chev"
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 4.5 6 8l3.5-3.5" />
+    </svg>
+  </button>
+
+  <div class="split__menu" id={id} role="menu" hidden data-ai-menu>
+    {
+      kinds.map((kind) => (
+        <button
+          type="button"
+          role="menuitem"
+          class="split__item"
+          data-ai-copy={kind}
+          data-goal="ai_prompt_copy"
+          data-goal-source={source}
+        >
+          {MENU[kind].title}
+          <span class="split__sub">{MENU[kind].sub}</span>
+        </button>
+      ))
+    }
+
+    <div class="split__rule" role="separator"></div>
+
+    <a role="menuitem" class="split__item" href={url(AI_FILES.agents)} download>
+      {L.downloadAgents} <code>agents.md</code>
+      <span class="split__sub">{L.downloadAgentsSub}</span>
+    </a>
+    <a role="menuitem" class="split__item" href={url(AI_FILES.llms)}>
+      {L.openLlms} <code>llms.txt</code>
+      <span class="split__sub">{L.openLlmsSub}</span>
+    </a>
+  </div>
+</div>
+
+<style>
+  .split {
+    position: relative;
+    display: inline-flex;
+  }
+
+  /* Две кнопки читаются как одна: общий контур без шва посередине. Отрицательный
+     margin съедает удвоенный волосок на стыке. */
+  .split :global(.split__main) {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  /* `.btn.split__more`, а не просто `.split__more`: у первого экрана есть своя
+     подгонка `.hero-plate :global(.btn) { padding: 0 24px }` той же
+     специфичности, и при равном весе выигрывал порядок подключения стилей —
+     стрелка получала 48 px горизонтальных полей из 52 и сжимала иконку до
+     двух пикселей. Лишний класс в селекторе решает спор явно. */
+  .split :global(.btn.split__more) {
+    width: 52px;
+    padding: 0;
+    margin-left: -1px;
+    flex: none;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+  }
+  .split :global(.btn.split__more.btn-sm) {
+    width: 42px;
+  }
+  /* Открытая стрелка поднимается над меню, иначе тень меню ложится на стык. */
+  .split :global(.btn.split__more[aria-expanded='true']) {
+    position: relative;
+    z-index: 1;
+  }
+  .split :global(.split__main[data-done]) {
+    color: var(--color-success);
+    border-color: var(--color-success);
+  }
+
+  .split__chev {
+    width: 12px;
+    height: 12px;
+    transition: transform 0.35s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .split :global(.btn.split__more[aria-expanded='true']) .split__chev {
+    transform: rotate(180deg);
+  }
+
+  .split__menu {
+    position: absolute;
+    top: calc(100% + 8px);
+    z-index: 30;
+    min-width: 360px;
+    padding: 6px;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    box-shadow: 0 18px 44px -24px rgb(0 0 0 / 0.35);
+  }
+  .split[data-align='start'] .split__menu {
+    left: 0;
+  }
+  .split[data-align='end'] .split__menu {
+    right: 0;
+  }
+  .split__menu[hidden] {
+    display: none;
+  }
+
+  .split__item {
+    display: block;
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: 0.5rem;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .split__item:hover,
+  .split__item:focus-visible {
+    background: var(--color-paper);
+  }
+  .split__item code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+  }
+  .split__sub {
+    display: block;
+    margin-top: 2px;
+    color: var(--color-muted);
+    font-weight: 400;
+    font-size: 0.875rem;
+  }
+  .split__rule {
+    height: 1px;
+    margin: 6px 10px;
+    background: var(--color-line);
+  }
+
+  /* На узком экране split занимает всю строку, как и соседние кнопки, а меню
+     раскрывается во всю его ширину — иначе оно вылезает за край страницы. */
+  @media (max-width: 719px) {
+    .split {
+      width: 100%;
+    }
+    .split :global(.split__main) {
+      flex: 1;
+    }
+    .split__menu {
+      left: 0;
+      right: 0;
+      min-width: 0;
+    }
+  }
+</style>
+
+<script>
+  import { AI_PROMPTS } from '../../config/ai-prompts';
+  import { copyText, flashCopied } from '../../lib/clipboard';
+
+  /**
+   * Обработчики висят на `document` и ставятся один раз за жизнь вкладки:
+   * после перехода ClientRouter кнопки на странице новые, а слушатели,
+   * привязанные к узлам, остались бы на уходящей разметке (CLAUDE.md,
+   * «Рабочий процесс»).
+   */
+  declare global {
+    interface Window {
+      __aiPromptInit?: boolean;
+    }
+  }
+
+  if (!window.__aiPromptInit) {
+    window.__aiPromptInit = true;
+
+    const menuOf = (el: Element) =>
+      el.closest('[data-ai-split]')?.querySelector<HTMLElement>('[data-ai-menu]') ?? null;
+    const toggleOf = (el: Element) =>
+      el.closest('[data-ai-split]')?.querySelector<HTMLElement>('[data-ai-toggle]') ?? null;
+
+    function closeAll(focusToggle?: HTMLElement) {
+      document.querySelectorAll<HTMLElement>('[data-ai-menu]').forEach((m) => (m.hidden = true));
+      document
+        .querySelectorAll<HTMLElement>('[data-ai-toggle]')
+        .forEach((t) => t.setAttribute('aria-expanded', 'false'));
+      focusToggle?.focus();
+    }
+
+    document.addEventListener('click', async (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const toggle = target.closest<HTMLElement>('[data-ai-toggle]');
+      if (toggle) {
+        const menu = menuOf(toggle);
+        if (!menu) return;
+        const willOpen = menu.hidden;
+        closeAll();
+        menu.hidden = !willOpen;
+        toggle.setAttribute('aria-expanded', String(willOpen));
+        if (willOpen) menu.querySelector<HTMLElement>('.split__item')?.focus();
+        return;
+      }
+
+      const copy = target.closest<HTMLElement>('[data-ai-copy]');
+      if (copy) {
+        // Локаль берётся из документа: страница целиком в одном языке, а
+        // отдельный data-атрибут на каждой кнопке был бы её копией.
+        const lang = document.documentElement.lang === 'en' ? 'en' : 'ru';
+        const kind = copy.dataset.aiCopy as 'terminal' | 'chat';
+        await copyText(AI_PROMPTS[lang]?.[kind] ?? '');
+        // Подтверждение показывает главная кнопка своей группы: пункт меню
+        // через мгновение скрывается вместе с меню, и надпись на нём никто бы
+        // не увидел.
+        const main = copy
+          .closest('[data-ai-split]')
+          ?.querySelector<HTMLElement>('.split__main');
+        if (main?.dataset.labelIdle) {
+          flashCopied(main, main.dataset.labelIdle, main.dataset.labelDone ?? 'Copied');
+        }
+        if (copy.matches('[role="menuitem"]')) closeAll(toggleOf(copy) ?? undefined);
+        return;
+      }
+
+      // Клик мимо: закрываем всё, кроме кликов внутри самого меню.
+      if (!target.closest('[data-ai-menu]')) closeAll();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      const open = document.querySelector<HTMLElement>('[data-ai-menu]:not([hidden])');
+      if (!open) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAll(toggleOf(open) ?? undefined);
+        return;
+      }
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = [...open.querySelectorAll<HTMLElement>('.split__item')];
+        if (!items.length) return;
+        e.preventDefault();
+        const at = items.indexOf(document.activeElement as HTMLElement);
+        const next = e.key === 'ArrowDown' ? at + 1 : at - 1;
+        items[(next + items.length) % items.length].focus();
+      }
+    });
+
+    // Уходящая страница не должна оставлять открытое меню на новой.
+    document.addEventListener('astro:before-swap', () => closeAll());
+  }
+</script>

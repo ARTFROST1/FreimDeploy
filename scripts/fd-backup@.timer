@@ -1,0 +1,20 @@
+# ЖИВОЙ ФАЙЛ. Таймер агента бэкапов; %i — инстанс (platform|sites).
+# Пара к scripts/fd-backup@.service; scripts/dist/fd-backup@.timer — симлинк
+# на этот файл (см. шапку сервиса). Включает таймер провижининг с панели
+# (`systemctl enable --now fd-backup@sites.timer`), а не harden-host.
+[Unit]
+Description=Nightly FrostDeploy backup (%i)
+
+[Timer]
+Unit=fd-backup@%i.service
+OnCalendar=*-*-* 02:30:00
+# Лимиты Cloud.ru считаются НА ТЕНАНТ (1000 RPS на Put), а серверов у владельца
+# много и все они стартовали бы ровно в 02:30. Полчаса разброса разносят парк.
+RandomizedDelaySec=1800
+# Сервер, выключенный в окно бэкапа, должен снять его при первой возможности,
+# а не ждать следующей ночи.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

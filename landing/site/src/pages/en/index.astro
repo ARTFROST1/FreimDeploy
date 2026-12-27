@@ -1,0 +1,13 @@
+---
+/**
+ * `/en/` — та же главная по-английски.
+ *
+ * Разметки здесь нет намеренно: она одна на обе локали
+ * (`components/pages/HomePage.astro`), а язык определяется адресом. Текст
+ * приходит из `src/i18n/content.en.ts` — см. доккоммент `src/i18n/index.ts`
+ * о том, почему английский живёт в коде, а не второй коллекцией.
+ */
+import HomePage from '../../components/pages/HomePage.astro';
+---
+
+<HomePage />

@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # frostdeploy.json
 
 The project configuration file — Freim Deploy's answer to `vercel.json` or `render.yaml`. It lives in

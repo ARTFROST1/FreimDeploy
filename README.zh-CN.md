@@ -19,7 +19,7 @@
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/ARTFROST1/FreimDeploy?include_prereleases&sort=semver&style=for-the-badge&label=release&color=38bdf8&logo=github&logoColor=white"></a>
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases"><img alt="下载量" src="https://img.shields.io/github/downloads/ARTFROST1/FreimDeploy/total?style=for-the-badge&label=downloads&color=22c55e"></a>
   <img alt="安装耗时" src="https://img.shields.io/badge/部署-约_10_分钟-6366f1?style=for-the-badge">
-  <a href="LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-proprietary-64748b?style=for-the-badge"></a>
+  <a href="LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-MIT-64748b?style=for-the-badge"></a>
   <a href="https://github.com/ARTFROST1/FreimSite"><img alt="站点模板：FreimSite" src="https://img.shields.io/badge/site_template-FreimSite-111316?style=for-the-badge"></a>
 </p>
 
@@ -337,7 +337,7 @@ Freim Deploy 需要 `x86_64` 架构的 Debian 12+ 或 Ubuntu 22.04+。AlmaLinux�
 <details>
 <summary><b>源码开放吗？</b></summary>
 
-不开放。本仓库分发的是安装脚本和可直接运行的构建产物，应用源码是私有的。更新包带签名，安装前会自动校验。
+开放。[源代码](CONTRIBUTING.md) 使用 MIT 许可证。更新包带签名，安装前会自动校验。
 
 </details>
 
@@ -345,7 +345,7 @@ Freim Deploy 需要 `x86_64` 架构的 Debian 12+ 或 Ubuntu 22.04+。AlmaLinux�
 
 ## 文档
 
-在没有源代码的情况下运行 Freim Deploy 所需的一切，都在 **[docs/](docs/)**（英文）：
+运行 Freim Deploy 所需的一切，都在 **[docs/](docs/)**（英文）：
 
 | 文档 | 内容 |
 | --- | --- |
@@ -370,7 +370,9 @@ Freim Deploy 需要 `x86_64` 架构的 Debian 12+ 或 Ubuntu 22.04+。AlmaLinux�
 
 ## 许可证
 
-专有软件 —— 见 [LICENSE](LICENSE)。安装脚本公开是为了让你在执行前能先读一遍；应用源码不对外分发。
+MIT 许可证详见 [LICENSE](LICENSE)。
+
+本地构建和测试方法见[贡献指南](CONTRIBUTING.md)。
 
 <div align="center">
 <br>

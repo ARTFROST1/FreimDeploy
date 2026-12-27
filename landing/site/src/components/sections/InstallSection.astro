@@ -1,0 +1,238 @@
+---
+/**
+ * InstallSection — два пути установки платформы: руками одной командой и
+ * руками AI-агента.
+ *
+ * Почему это отдельный компонент, а не вариант готового: единственная секция
+ * лендинга, где содержимое — исполняемый текст. Команда и промпт не «копия»,
+ * их посетитель вставляет в терминал или в чат агента, поэтому им нужны свой
+ * моноширинный блок, подпись источника и кнопка копирования с подтверждением.
+ * Ни одна секция каталога §9 такого контракта не несёт.
+ *
+ * Симметрия колонок — требование владельца, а не украшение: в прототипе v9
+ * левая колонка была заметно короче правой, и разворот выглядел кривым.
+ * Держится она тем, что оба блока кода имеют одинаковую минимальную высоту, а
+ * у каждой колонки есть ряд действий внизу.
+ */
+import { getCollection, getEntry } from 'astro:content';
+import AiPromptButton from '../ui/AiPromptButton.astro';
+import { SITE } from '../../config/site';
+import { inFileOrder } from '../../lib/collections';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry, tList } from '../../lib/i18n-content';
+
+interface Props {
+  /** `id` секции для якорной ссылки из шапки. */
+  id?: string;
+}
+const { id = 'install' } = Astro.props;
+
+/* `id` уже есть в data (он часть схемы), поэтому спред его и приносит —
+   раскладывать e.id отдельно нельзя, TypeScript справедливо ругается на
+   перезапись. Порядок берём из файла: см. доккоммент lib/collections.ts. */
+const locale = localeFrom(Astro.currentLocale);
+const L = ui(locale);
+const WAYS = await tList(locale, 'install');
+const T = (await tEntry(locale, 'sections')).install;
+
+/** Ссылка «прочитать установщик» ведёт в репозиторий: установщик открыт, и
+ *  это единственное честное подтверждение фразы «его можно прочитать до
+ *  запуска». Адрес структурный, поэтому живёт в config, а не в контенте. */
+const INSTALLER_URL = `${SITE.repo}/blob/main/install.sh`;
+
+---
+
+<section class="section" id={id}>
+  <div class="container-page">
+    <div class="max-w-3xl" data-reveal>
+      <h2 class="font-heading text-3xl font-extrabold tracking-tight md:text-4xl" data-cms="sections::install.title">
+        {T.title}
+      </h2>
+      <p class="mt-6 text-lg leading-relaxed text-muted" data-cms="sections::install.body">{T.body}</p>
+    </div>
+
+    <div class="ins-grid mt-12 md:mt-16">
+      {
+        WAYS.map((way, i) => (
+          <div class="ins-col" data-reveal style={`transition-delay:${i * 90}ms`}>
+            <h3
+              class="font-heading text-xl font-bold tracking-tight"
+              data-cms={`install:${way.id}:title`}
+            >
+              {way.title}
+            </h3>
+            <p class="mt-3 leading-relaxed text-muted" data-cms={`install:${way.id}:description`}>
+              {way.description}
+            </p>
+
+            <div class="mt-7 overflow-hidden rounded-xl bg-ink">
+              <div class="flex items-center justify-between gap-4 border-b border-white/10 px-5 py-2.5">
+                <span
+                  class="font-mono text-xs text-white/55"
+                  data-cms={`install:${way.id}:codeLabel`}
+                >
+                  {way.codeLabel}
+                </span>
+                <button
+                  type="button"
+                  class="ins-copy"
+                  data-copy-for={`code-${way.id}`}
+                  data-label-idle={L.copyIdle}
+                  data-label-done={L.copyDone}
+                  data-goal="install_copy"
+                  data-goal-source={way.id}
+                >
+                  {L.copyIdle}
+                </button>
+              </div>
+              <pre
+                class="ins-code"
+                id={`code-${way.id}`}
+                data-cms={`install:${way.id}:code`}>{way.code}</pre>
+            </div>
+
+            {/* Ряд действий есть у ОБЕИХ колонок — этим и держится их
+                симметрия: у блоков кода одинаковая минимальная высота, а под
+                ними одинаковая полоса кнопок. Условие по `way.id`, а не по
+                индексу: порядок путей задаётся файлом контента и когда-нибудь
+                поменяется, а привязка «установщик — к ручному пути» нет. */}
+            <div class="mt-5">
+              {way.id === 'manual' ? (
+                <a
+                  href={INSTALLER_URL}
+                  class="btn btn-outline btn-sm"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-goal="installer_read"
+                >
+                  {L.readInstaller}
+                </a>
+              ) : (
+                <AiPromptButton
+                  id="ai-install"
+                  primary="chat"
+                  label={L.chatVariant}
+                  size="sm"
+                  align="start"
+                  source="install"
+                />
+              )}
+            </div>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<style>
+  /* Две равные колонки с волосяным разделителем ровно посередине. Разделитель
+     рисуется границей второй колонки, а не абсолютным псевдоэлементом: так он
+     сам исчезает, когда сетка схлопывается в одну колонку. */
+  .ins-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 3rem;
+  }
+  @media (min-width: 1000px) {
+    .ins-grid {
+      grid-template-columns: 1fr 1fr;
+      gap: 0;
+    }
+    .ins-col + .ins-col {
+      border-left: 1px solid var(--color-line);
+      padding-left: clamp(2.5rem, 5vw, 5.5rem);
+    }
+    .ins-col:first-child {
+      padding-right: clamp(2.5rem, 5vw, 5.5rem);
+    }
+  }
+  /* min-width: 0 обязателен — иначе длинная команда в <pre> распирает колонку
+     и ломает сетку вместо того, чтобы прокручиваться внутри блока. */
+  .ins-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ins-code {
+    margin: 0;
+    padding: 1.125rem 1.25rem;
+    /* Ровно три строки минимум. Слева команда однострочная, справа промпт —
+       трёхстрочный; без общего минимума колонки расходятся по высоте и ряды
+       кнопок под ними перестают стоять на одной линии. */
+    min-height: calc(3 * 1.8em + 2.25rem);
+    box-sizing: border-box;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    line-height: 1.8;
+    color: rgb(255 255 255 / 0.82);
+    /* Многострочный промпт приходит из JSON с переводами строк — сохраняем их
+       как есть, но даём длинной строке возможность прокрутиться. */
+    white-space: pre;
+  }
+
+  .ins-copy {
+    flex: none;
+    height: 2rem;
+    padding-inline: 0.75rem;
+    border: 1px solid rgb(255 255 255 / 0.26);
+    border-radius: 0.5rem;
+    background: transparent;
+    color: rgb(255 255 255 / 0.82);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      color 0.2s ease,
+      background-color 0.2s ease,
+      border-color 0.2s ease;
+  }
+  .ins-copy:hover {
+    background: #fff;
+    border-color: #fff;
+    color: var(--color-ink);
+  }
+  .ins-copy[data-done] {
+    color: var(--color-success);
+    border-color: var(--color-success);
+    background: transparent;
+  }
+</style>
+
+<script>
+  /**
+   * Копирование команды из блока кода. Обработчик висит на `document` и
+   * ставится один раз за жизнь вкладки: после перехода ClientRouter кнопки
+   * на странице новые, а слушатели, привязанные к узлам, остались бы на
+   * разметке уходящей страницы (CLAUDE.md, «Рабочий процесс»).
+   *
+   * Сам буфер и подтверждение — общий модуль с кнопкой «Скопировать для AI»
+   * (lib/clipboard.ts): на одной странице два копирующих действия, и отклик
+   * у них обязан быть одинаковым.
+   */
+  import { copyText, flashCopied } from '../../lib/clipboard';
+
+  declare global {
+    interface Window {
+      __installCopyInit?: boolean;
+    }
+  }
+
+  if (!window.__installCopyInit) {
+    window.__installCopyInit = true;
+
+    document.addEventListener('click', async (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-copy-for]');
+      if (!btn) return;
+
+      const source = document.getElementById(btn.dataset.copyFor!);
+      if (!source) return;
+
+      await copyText(source.textContent ?? '');
+      flashCopied(btn, btn.dataset.labelIdle!, btn.dataset.labelDone!);
+    });
+  }
+</script>

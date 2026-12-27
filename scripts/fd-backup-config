@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+#
+# fd-backup-config <instance> — install the backup agent's configuration and
+# credentials for one instance (platform | sites). Configuration arrives on
+# STDIN. There is no read mode: this helper writes, never shows.
+#
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-backup-config
+# and whitelisted in /etc/sudoers.d/frostdeploy, so the panel can provision a
+# server over SSH without a root shell.
+#
+# ─── Why a helper and not `sudo tee` ────────────────────────────────────────
+#
+# The same reason the other three exist (audit C-3): sudo compares arguments
+# with fnmatch() over the argv joined into ONE string and without FNM_PATHNAME,
+# so `*` in a sudoers rule spans spaces and slashes alike. A grant like
+# `tee /etc/frostdeploy/backup/*` would therefore let the panel write any file
+# under /etc it can name, with any content. The whitelist entry for this file
+# carries no argument specification at all — exactly like fd-run-build's — and
+# every constraint is enforced here, in code, where it can be read and tested.
+#
+# Secrets come on stdin, never in argv: argv is visible to every user on the
+# host through `ps`, and sudo copies it into the journal.
+#
+# ─── STDIN format ───────────────────────────────────────────────────────────
+#
+#   [conf]
+#   SITES_ROOT=/srv/frostdeploy
+#   EXCLUDE_PATHS=/srv/frostdeploy/*/shared/tmp
+#
+#   [env]
+#   AWS_ACCESS_KEY_ID=...
+#   AWS_SECRET_ACCESS_KEY=...
+#   RESTIC_REPOSITORY=s3:https://s3.cloud.ru/fd-backups-srv-7/repo
+#
+#   [password]
+#   <the repository password, one line, taken literally>
+#
+# Rules, all enforced below:
+#   * a section header is a line that is EXACTLY [conf], [env] or [password];
+#   * sections may come in any order, each at most once, any may be omitted —
+#     an omitted section leaves its file untouched, a present one REPLACES the
+#     file completely (no merge: a merge cannot express "remove this key");
+#   * inside [conf] and [env]: KEY=VALUE, one per line; blank lines and lines
+#     starting with '#' are ignored; the key must be on the allowlist for that
+#     section and must not repeat;
+#   * NO key names an executable. The allowlist is paths and credentials only.
+#     A settable restic/sqlite3/node/fd-snapshot path would let the panel pick
+#     what runs as the agent (CAP_DAC_READ_SEARCH) and read the whole host;
+#   * values (and the password) must be printable ASCII without spaces
+#     (0x21..0x7E). That covers URLs, base64 keys and paths, and it means the
+#     written file cannot smuggle a newline into systemd's EnvironmentFile
+#     parser or a quote into the agent's line-based reader. [env] values are
+#     stricter still: no quote and no trailing backslash, because systemd's
+#     EnvironmentFile parser treats those specially and would then disagree with
+#     the agent's plain line reader about what the value even is;
+#   * SITES_ROOT itself must be /srv/frostdeploy or a path under it. It is
+#     backed up wholesale AND seeds the allowlist below, so an unbounded value
+#     (SITES_ROOT=/) alone streams the whole host into a panel-chosen bucket;
+#   * INCLUDE_PATHS/EXCLUDE_PATHS elements must sit under an allowed root
+#     (the pinned SITES_ROOT, /var/lib/caddy, /etc/frostdeploy). Unbounded,
+#     INCLUDE_PATHS plus a panel-chosen RESTIC_REPOSITORY is exfiltration of
+#     /etc, /root and /home into a bucket the panel controls;
+#   * RESTIC_CACHE_DIR must be /var/lib/frostdeploy-backup or a path under it
+#     (§6.17). Not exfiltration — the cache holds encrypted repository blobs —
+#     but the value goes straight into `restic --cache-dir`, and that directory
+#     GROWS: unbounded, the panel could name /boot, /tmp or the partition the
+#     site databases live on and fill it;
+#   * [password] holds exactly one non-empty line, taken as-is;
+#   * anything unknown — a section, a key, a stray line — is a hard error.
+#     A backup configuration that was 90% applied is worse than none, because
+#     it looks configured.
+#
+# Files written (atomically, tmp + mv, into a 0700 root:root directory):
+#   /etc/frostdeploy/backup/<instance>.conf            0644 root:root
+#   /etc/frostdeploy/backup/<instance>.env             0600 root:root
+#   /etc/frostdeploy/backup/repo-password-<instance>   0600 root:root
+#
+# The .conf is 0644 per spec §8.4 (it holds no secret); what actually keeps it
+# private is the 0700 directory. The agent reads all three as an unprivileged
+# user purely through CAP_DAC_READ_SEARCH granted by its unit.
+#
+set -euo pipefail
+
+# ─── Локаль: C, и это не косметика (BKP-F6, живой прогон 2026-08-16) ────────
+#
+# Диапазоны в bash-регексах ([[ =~ ]]) сравниваются по ПОРЯДКУ СОРТИРОВКИ
+# текущей локали, а не по кодам символов. Под en_US.UTF-8 — локалью по
+# умолчанию на обычном Debian-хосте — в диапазон `[!-~]` НЕ ПОПАДАЮТ ни
+# буквы, ни цифры, ни `$`: glibc раскладывает пунктуацию, цифры и буквы в
+# другом порядке. То есть проверка «печатный ASCII без пробелов» отвергала
+# ЛЮБОЙ нормальный ключ, и провижининг агента не мог пройти ни разу ни на
+# одном хосте с UTF-8-локалью. Тесты этого не видели: они гоняются под
+# локалью разработчика/раннера, где повезло.
+#
+# LC_ALL=C возвращает диапазонам смысл «по кодам символов» — ровно то, что
+# написано в комментариях ниже. Пинить локаль обязан любой shell-скрипт,
+# который валидирует БАЙТЫ, а не человеческий текст.
+export LC_ALL=C
+
+# FD_BACKUP_CONFIG_DIR: test-only sandbox. When it is set the helper REFUSES to
+# run as root, so it can never be used to redirect a real (root) invocation
+# somewhere else; and a non-root run cannot write into /etc anyway. sudo clears
+# the environment before running this file, so it cannot arrive from the panel.
+CONF_DIR="${FD_BACKUP_CONFIG_DIR:-/etc/frostdeploy/backup}"
+SANDBOX=false
+[[ -n "${FD_BACKUP_CONFIG_DIR:-}" ]] && SANDBOX=true
+
+MAX_INPUT_BYTES=16384
+MAX_LINES=64
+MAX_LINE_BYTES=4096
+
+# Paths and credentials only. No executable path is settable — see the header.
+# PG_DATABASES (task П6): comma-separated project slugs whose managed Postgres
+# database the agent must dump into the snapshot. Not a path, not an
+# executable — just names the agent hands to `fd-db --dump`, which validates
+# them again on its own side.
+CONF_KEYS="SITES_ROOT INCLUDE_PATHS EXCLUDE_PATHS PG_DATABASES"
+ENV_KEYS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REPOSITORY RESTIC_CACHE_DIR RESTIC_COMPRESSION"
+# Roots an INCLUDE_PATHS/EXCLUDE_PATHS element may live under. The agent must
+# read broadly (whole project trees, Caddy state), but not anywhere the panel
+# names. SITES_ROOT is added once known (it defaults to /srv/frostdeploy).
+PATH_PREFIXES=("/var/lib/caddy" "/etc/frostdeploy")
+DEFAULT_SITES_ROOT="/srv/frostdeploy"
+# Каталог состояния агента — фикс, не настройка (scripts/fd-backup's STATE_DIR).
+# Единственная роль здесь: потолок для RESTIC_CACHE_DIR (§6.17). Кэш restic не
+# содержит данных хоста — это зашифрованные блобы репозитория, — поэтому речь
+# не об эксфильтрации; но значение уезжает в `restic --cache-dir` как есть, и
+# каталог этот РАСТЁТ. Ненастроенный потолок значит, что панель может назначить
+# кэшем /boot, /tmp или раздел с базами и заполнить его. Все остальные пути,
+# которыми агент распоряжается, уже загнаны в заборы — этот оставался снаружи.
+AGENT_STATE_DIR="/var/lib/frostdeploy-backup"
+# KEEP IN SYNC with the identically named lists in scripts/fd-backup: writing a
+# key the agent then ignores is a silent misconfiguration.
+# scripts/__tests__/backup-agent.test.ts compares the two files.
+
+die() { echo "fd-backup-config: $1" >&2; exit 1; }
+
+# realpath -m без realpath: coreutils'ного -m нет на macOS (тестовый стенд), а
+# нужен именно he-doesn't-have-to-exist вариант. Симлинки разрешаются через
+# `cd && pwd -P` на ближайшем существующем родителе — тот же приём, что real_m
+# в fd-restore-apply (KEEP IN SYNC по духу, не по байтам).
+real_m() {
+  local p="$1" suffix="" resolved
+  while [[ ! -e "${p}" && "${p}" != "/" ]]; do
+    suffix="/$(basename "${p}")${suffix}"
+    p="$(dirname "${p}")"
+  done
+  resolved="$(cd "${p}" 2>/dev/null && pwd -P)" || resolved="${p}"
+  if [[ "${resolved}" == "/" ]]; then resolved=""; fi
+  printf '%s%s
+' "${resolved}" "${suffix}"
+}
+
+if [[ "${SANDBOX}" == "true" ]]; then
+  [[ ${EUID} -ne 0 ]] || die "FD_BACKUP_CONFIG_DIR is a test-only override and must not be used as root"
+else
+  [[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+fi
+
+[[ $# -eq 1 ]] || die "usage: fd-backup-config <platform|sites>   (configuration on stdin)"
+INSTANCE="$1"
+[[ "${INSTANCE}" =~ ^(platform|sites)$ ]] \
+  || die "refusing instance '${INSTANCE}' (expected platform|sites)"
+
+# ─── Read stdin, bounded ────────────────────────────────────────────────────
+# head -c with one byte more than the limit, then a size check: reading first
+# and complaining later means an endless stdin cannot fill the disk of a host
+# whose panel is compromised.
+INPUT="$(mktemp "${TMPDIR:-/tmp}/fd-backup-config.XXXXXX")"
+trap 'rm -f "${INPUT}"' EXIT
+chmod 0600 "${INPUT}"
+head -c "$((MAX_INPUT_BYTES + 1))" > "${INPUT}"
+[[ -s "${INPUT}" ]] || die "empty configuration on stdin"
+size="$(wc -c < "${INPUT}" | tr -d ' ')"
+[[ "${size}" -le "${MAX_INPUT_BYTES}" ]] \
+  || die "configuration larger than ${MAX_INPUT_BYTES} bytes"
+
+VALUE_RE='^[!-~]+$'   # printable ASCII, no space, no control character
+
+key_allowed() { # <key> <allowlist>
+  local k
+  for k in $2; do [[ "$1" == "${k}" ]] && return 0; done
+  return 1
+}
+
+# ─── Parse ──────────────────────────────────────────────────────────────────
+section=""
+declare -A SEEN_SECTION=()
+declare -A SEEN_KEY=()
+conf_body=""
+env_body=""
+password=""
+lineno=0
+# Captured for the post-parse path check: SITES_ROOT can appear AFTER the
+# INCLUDE/EXCLUDE line it needs to be validated against, so the prefix check
+# runs once, at the end, when the full picture is known.
+sites_root_val=""
+path_tokens=()
+# То же самое для RESTIC_CACHE_DIR (§6.17): проверка живёт рядом с проверкой
+# SITES_ROOT, потому что обе нуждаются в under_prefix, объявленной ниже цикла.
+cache_dir_val=""
+
+while IFS= read -r line || [[ -n "${line}" ]]; do
+  lineno=$((lineno + 1))
+  [[ ${lineno} -le ${MAX_LINES} ]] || die "more than ${MAX_LINES} lines on stdin"
+  [[ ${#line} -le ${MAX_LINE_BYTES} ]] || die "line ${lineno} is longer than ${MAX_LINE_BYTES} bytes"
+  line="${line%$'\r'}"
+
+  case "${line}" in
+    '['*']')
+      case "${line}" in
+        '[conf]'|'[env]'|'[password]') ;;
+        *) die "line ${lineno}: unknown section ${line} (expected [conf], [env] or [password])" ;;
+      esac
+      section="${line:1:${#line}-2}"
+      [[ -z "${SEEN_SECTION[${section}]:-}" ]] || die "section [${section}] appears twice"
+      SEEN_SECTION["${section}"]=1
+      continue
+      ;;
+  esac
+
+  if [[ "${section}" == "password" ]]; then
+    # Taken literally — a password may legitimately start with '#'.
+    [[ -z "${password}" ]] || die "section [password] must hold exactly one line"
+    [[ "${line}" =~ ${VALUE_RE} ]] \
+      || die "line ${lineno}: password must be printable ASCII without spaces"
+    password="${line}"
+    continue
+  fi
+
+  [[ -z "${line}" || "${line}" == \#* ]] && continue
+  [[ -n "${section}" ]] || die "line ${lineno}: data before the first section header"
+  [[ "${line}" == *=* ]] || die "line ${lineno}: expected KEY=VALUE"
+
+  key="${line%%=*}"
+  value="${line#*=}"
+  [[ "${key}" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "line ${lineno}: bad key '${key}'"
+  case "${section}" in
+    conf) key_allowed "${key}" "${CONF_KEYS}" || die "line ${lineno}: key ${key} is not allowed in [conf]" ;;
+    env)  key_allowed "${key}" "${ENV_KEYS}"  || die "line ${lineno}: key ${key} is not allowed in [env]"  ;;
+  esac
+  [[ -z "${SEEN_KEY[${section}/${key}]:-}" ]] || die "line ${lineno}: ${key} repeats in [${section}]"
+  SEEN_KEY["${section}/${key}"]=1
+  # INCLUDE_PATHS/EXCLUDE_PATHS are space-separated lists, so they are the one
+  # place a space is meaningful; every other value must have none.
+  case "${key}" in
+    INCLUDE_PATHS|EXCLUDE_PATHS)
+      [[ "${value}" =~ ^[!-~]+([[:space:]][!-~]+)*$ ]] \
+        || die "line ${lineno}: ${key} must be a space-separated list of printable tokens"
+      # Each element must be an absolute path; the prefix check is post-parse.
+      # shellcheck disable=SC2206  # deliberate word-split into path tokens
+      local_tokens=(${value})
+      for tok in "${local_tokens[@]}"; do
+        [[ "${tok}" == /* ]] || die "line ${lineno}: ${key} element '${tok}' is not an absolute path"
+        path_tokens+=("${tok}")
+      done ;;
+    PG_DATABASES)
+      # Shape-checked here, not just "printable": each element becomes a FILE
+      # NAME in the agent's staging directory and an argument to a root helper.
+      # Same slug rule as scripts/fd-db's SLUG_RE and the panel's project
+      # names — KEEP IN SYNC with both.
+      [[ "${value}" =~ ^[a-z][a-z0-9-]{0,28}(,[a-z][a-z0-9-]{0,28})*$ ]] \
+        || die "line ${lineno}: PG_DATABASES must be comma-separated project slugs ([a-z][a-z0-9-]{0,28})" ;;
+    *)
+      [[ "${value}" =~ ${VALUE_RE} ]] \
+        || die "line ${lineno}: value of ${key} must be printable ASCII without spaces"
+      # systemd's EnvironmentFile parser strips surrounding quotes and treats a
+      # trailing backslash as a line continuation; the agent's line reader does
+      # neither. A value carrying those would mean two different things to the
+      # two readers, so it is refused rather than silently reinterpreted.
+      if [[ "${section}" == "env" ]]; then
+        case "${value}" in
+          *\"*|*\'*) die "line ${lineno}: [env] value of ${key} must not contain quotes" ;;
+          *\\)       die "line ${lineno}: [env] value of ${key} must not end with a backslash" ;;
+        esac
+      fi
+      if [[ "${section}" == "conf" && "${key}" == "SITES_ROOT" ]]; then
+        sites_root_val="${value}"
+      fi
+      if [[ "${section}" == "env" && "${key}" == "RESTIC_CACHE_DIR" ]]; then
+        cache_dir_val="${value}"
+      fi ;;
+  esac
+
+  case "${section}" in
+    conf) conf_body+="${key}=${value}"$'\n' ;;
+    env)  env_body+="${key}=${value}"$'\n'  ;;
+  esac
+done < "${INPUT}"
+
+if [[ -n "${SEEN_SECTION[password]:-}" && -z "${password}" ]]; then
+  die "section [password] is empty"
+fi
+
+# under_prefix <path> <prefix> — true when <path> is <prefix> or below it, by
+# whole path segment. An EMPTY prefix is refused, so a degenerate root can never
+# collapse the test into allow-all (that was the SEC-2 round-1 bug: '/'
+# stripped by %/ became '', and '== /*' matched every absolute path). Segment
+# boundary, not string prefix, so /var/lib/caddy does NOT match
+# /var/lib/caddy-evil.
+under_prefix() { # <path> <prefix>
+  local path="$1" prefix="${2%/}"
+  [[ -n "${prefix}" ]] || return 1
+  [[ "${path}" == "${prefix}" || "${path}" == "${prefix}/"* ]]
+}
+
+# ─── SITES_ROOT confinement (SEC-2) ─────────────────────────────────────────
+# SITES_ROOT is set freely by the panel, the agent backs it up WHOLESALE
+# (fd-backup: INCLUDE_ARGS+=("${sites_root}")), AND it seeds the include/exclude
+# allowlist below. Unbounded it is a full-host exfiltration primitive on its own
+# — SITES_ROOT=/ streams the entire host into a panel-chosen repository, and it
+# also collapses the prefix check. So it is pinned under the fixed project root
+# (/srv/frostdeploy, the same root harden-host.sh / prepare-host.sh create as
+# BASE_DIR). This check runs even with no INCLUDE/EXCLUDE lines present.
+case "${sites_root_val}" in
+  *"/../"*|*"/..") die "SITES_ROOT '${sites_root_val}' contains '..' — refused" ;;
+esac
+if [[ -n "${sites_root_val}" ]] && ! under_prefix "${sites_root_val%/}" "${DEFAULT_SITES_ROOT}"; then
+  die "SITES_ROOT must be ${DEFAULT_SITES_ROOT} or a path under it (got '${sites_root_val}')"
+fi
+
+# ─── RESTIC_CACHE_DIR confinement (§6.17) ───────────────────────────────────
+# Ключ был в allowlist'е и принимался КАК ЕСТЬ. Не эксфильтрация — в кэше
+# лежат зашифрованные блобы самого репозитория, — а DoS-мина: агент передаёт
+# значение в `restic --cache-dir`, restic создаёт каталог и наполняет его, и
+# панель могла назначить кэшем /boot, /tmp или раздел, где живут базы сайтов.
+# Забор тот же по устройству, что у SITES_ROOT: посегментный under_prefix
+# плюс отдельный отказ на '..', плюс проверка ПОСЛЕ разрешения симлинков —
+# каталог состояния принадлежит агенту, но симлинк внутрь него мог положить
+# кто угодно с записью туда.
+if [[ -n "${cache_dir_val}" ]]; then
+  case "${cache_dir_val}" in
+    *"/../"*|*"/..") die "RESTIC_CACHE_DIR '${cache_dir_val}' contains '..' — refused" ;;
+  esac
+  [[ "${cache_dir_val}" == /* ]] \
+    || die "RESTIC_CACHE_DIR must be an absolute path (got '${cache_dir_val}')"
+  if ! under_prefix "${cache_dir_val%/}" "${AGENT_STATE_DIR}"; then
+    die "RESTIC_CACHE_DIR must be ${AGENT_STATE_DIR} or a path under it (got '${cache_dir_val}')"
+  fi
+  cache_real="$(real_m "${cache_dir_val%/}")"
+  state_real="$(real_m "${AGENT_STATE_DIR}")"
+  under_prefix "${cache_real}" "${state_real}" \
+    || die "RESTIC_CACHE_DIR must be ${AGENT_STATE_DIR} or a path under it (resolves to '${cache_real}')"
+fi
+
+# ─── Path prefix check (SEC-2) ──────────────────────────────────────────────
+# INCLUDE_PATHS is what the agent hands restic to read; unbounded, plus a
+# panel-chosen repository, it is an exfiltration primitive for /etc, /root and
+# /home. Confine every element (include AND exclude) to a known root. Not
+# outright removal — the agent must read whole project trees and Caddy state —
+# but within the fence. SITES_ROOT is already pinned above, so trusting it here
+# is no longer circular.
+if [[ ${#path_tokens[@]} -gt 0 ]]; then
+  effective_sites_root="${sites_root_val:-${DEFAULT_SITES_ROOT}}"
+  allowed_roots=("${effective_sites_root}" "${DEFAULT_SITES_ROOT}" "${PATH_PREFIXES[@]}")
+  for tok in "${path_tokens[@]}"; do
+    # A '..' component escapes any prefix, so it is refused outright rather
+    # than reasoned about.
+    case "${tok}" in
+      */../*|*/..) die "path '${tok}' contains '..' — refused" ;;
+    esac
+    ok=false
+    for root in "${allowed_roots[@]}"; do
+      if under_prefix "${tok}" "${root}"; then ok=true; break; fi
+    done
+    [[ "${ok}" == "true" ]] \
+      || die "path '${tok}' is outside the allowed roots (${allowed_roots[*]})"
+    # Симлинки: префикс проверяется и у РАЗРЕШЁННОГО пути (аудит 2026-08-17,
+    # SEC). Панель создаёт деревья проектов, то есть может создать внутри
+    # SITES_ROOT симлинк наружу; include-путь через такой симлинк прошёл бы
+    # текстовую проверку, а restic унёс бы содержимое ЦЕЛИ в бакет, выбранный
+    # панелью. -m: путь может ещё не существовать — тогда резолвится родитель.
+    tok_real="$(real_m "${tok}")"
+    [[ -n "${tok_real}" ]] || die "cannot resolve path '${tok}'"
+    ok=false
+    for root in "${allowed_roots[@]}"; do
+      # Корень резолвится ТЕМ ЖЕ способом: /var на macOS сам симлинк на
+      # /private/var, и сравнение resolved-пути с не-resolved корнем давало бы
+      # ложный отказ на любом хосте с симлинкой в системном префиксе.
+      root_real="$(real_m "${root}")"
+      if under_prefix "${tok_real}" "${root_real}"; then ok=true; break; fi
+    done
+    [[ "${ok}" == "true" ]] \
+      || die "path '${tok}' resolves to '${tok_real}' — outside the allowed roots"
+    # Хвостовой '/': для симлинка на каталог restic сохранил бы содержимое
+    # цели вместо самого симлинка — запрещаем форму, а не гадаем.
+    [[ "${tok}" == */ ]] && die "path '${tok}' must not end with '/'"
+  done
+fi
+
+[[ -n "${conf_body}${env_body}${password}" ]] || die "nothing to write"
+
+# ─── Write ──────────────────────────────────────────────────────────────────
+# The directory is created here too, not only by harden-host.sh: provisioning a
+# server whose baseline predates backups must not fail on a missing directory.
+if [[ "${SANDBOX}" == "true" ]]; then
+  install -d -m 0700 "${CONF_DIR}" || die "cannot create ${CONF_DIR}"
+else
+  install -d -m 0700 -o root -g root "${CONF_DIR}" || die "cannot create ${CONF_DIR}"
+fi
+
+write_file() { # <dest> <mode>; content on stdin
+  local dest="$1" mode="$2" tmp
+  tmp="$(mktemp "${dest}.XXXXXX")"
+  cat > "${tmp}"
+  chmod "${mode}" "${tmp}"
+  if [[ "${SANDBOX}" != "true" ]]; then
+    chown root:root "${tmp}" || { rm -f "${tmp}"; die "cannot chown ${dest}"; }
+  fi
+  # mv within the same directory is a rename(2): readers see either the old
+  # file or the new one, never a half-written one, and never a moment where the
+  # file exists with default permissions.
+  mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; die "cannot install ${dest}"; }
+  echo "fd-backup-config: wrote ${dest} (${mode})"
+}
+
+if [[ -n "${conf_body}" ]]; then
+  printf '# Managed by fd-backup-config. Hand edits are overwritten.\n%s' "${conf_body}" \
+    | write_file "${CONF_DIR}/${INSTANCE}.conf" 0644
+fi
+if [[ -n "${env_body}" ]]; then
+  printf '# Managed by fd-backup-config. Hand edits are overwritten.\n%s' "${env_body}" \
+    | write_file "${CONF_DIR}/${INSTANCE}.env" 0600
+fi
+if [[ -n "${password}" ]]; then
+  # No trailing comment line here: restic reads the whole file as the password.
+  printf '%s\n' "${password}" \
+    | write_file "${CONF_DIR}/repo-password-${INSTANCE}" 0600
+fi
+
+# ─── Каталог состояния агента: панель обязана прочитать его отчёт (BKP-F8) ───
+#
+# Агент пишет /var/lib/frostdeploy-backup/last-<instance>.json — единственный
+# канал, из которого панель узнаёт, чем кончился прогон. Базовая линия до этой
+# правки отдавала каталог группе агента, и панель не могла даже войти внутрь:
+# успешные бэкапы отображались красными, а слой алертов (дедман, уведомления)
+# строится ровно на этих строках — то есть ложная тревога была бы штатной.
+#
+# Чиним ЗДЕСЬ, а не только в harden-host.sh, по той же причине, что и создание
+# CONF_DIR выше: хосты с уже накатанной базовой линией не переустанавливают её
+# при обновлении релиза, а провижининг — ровно тот момент, когда панель
+# начинает читать отчёты. Операция идемпотентна и ничего не удаляет.
+#
+# Каталог-привратник: внутрь пускаем только группу панели, всё секретное
+# (staging с незашифрованными копиями баз, cache, restore) остаётся за своими
+# 0750 fd-backup:fd-backup — их владельца и режим тут не трогаем.
+if [[ "${SANDBOX}" != "true" ]]; then
+  STATE_DIR="/var/lib/frostdeploy-backup"
+  # Имя юзера панели — из SUDO_USER, не литерал (аудит 2026-08-17): хелпер
+  # зовёт ровно панель через sudo, то есть SUDO_USER и ЕСТЬ её юзер, каким бы
+  # именем хост ни был поднят (--user у harden-host.sh настраиваемый).
+  # Захардкоженный 'frostdeploy' на таком хосте молча пропускал этот блок — и
+  # BKP-F8 воспроизводился под другим именем. root (SSH с панели на чужой
+  # сервер) отфильтровывается: там панель читает отчёты root'ом, чинить нечего.
+  PANEL_USER="${SUDO_USER:-}"
+  if [[ -n "${PANEL_USER}" && "${PANEL_USER}" != "root" && -d "${STATE_DIR}" ]] \
+    && id "${PANEL_USER}" >/dev/null 2>&1; then
+    panel_group="$(id -gn "${PANEL_USER}")"
+    agent_owner="$(stat -c '%U' "${STATE_DIR}")"
+    # Владельца НЕ меняем: каталог принадлежит агенту, и если он вдруг чужой —
+    # это не та ситуация, которую чинит хелпер учёток, а повод разобраться.
+    if chgrp "${panel_group}" "${STATE_DIR}" 2>/dev/null \
+      && chmod 0750 "${STATE_DIR}" 2>/dev/null; then
+      echo "fd-backup-config: ${STATE_DIR} — 0750 ${agent_owner}:${panel_group} (отчёты видны панели)"
+    else
+      echo "fd-backup-config: warning: не удалось открыть ${STATE_DIR} группе ${panel_group}" >&2
+      echo "fd-backup-config: warning: панель не увидит результат прогонов" >&2
+    fi
+  fi
+fi

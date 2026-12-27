@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # Operating your install
 
 Everything here is day-two work: what to press when something breaks, how to update, and what has to
@@ -118,3 +123,11 @@ frostdeploy uninstall --purge   # remove everything: databases, /srv, project us
 
 Both print exactly what they will delete and ask for confirmation unless `--yes` is passed. Without
 `--purge`, reinstalling later picks up where you left off.
+
+### Viewing recovery credentials
+
+In the Backups panel, an account with permission to manage settings can view the
+backup passphrase and encryption key. Open the recovery credentials dialog and
+confirm your current password. The audit log records a
+`recovery_secrets.revealed` event without the credential values. Save these values
+in your password manager and keep them available for disaster recovery.

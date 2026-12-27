@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# fd-mtls — client-certificate authority for the FrostDeploy admin panel.
+#
+# WHAT THIS IS FOR
+#   The panel is the highest-value surface in the product: a session there means
+#   root over SSH on every managed server. Before this, the login form was
+#   reachable by anyone who could resolve the domain (and, worse, by anyone who
+#   scanned port 9000 — see docs/SECURITY-AUDIT-2026-07-30.md C-2).
+#
+#   A client certificate moves the boundary from "guess the password" to
+#   "possess a key". Caddy rejects the TLS handshake itself when no valid client
+#   certificate is presented, so an attacker never even sees the login form.
+#   Think of it as an SSH key, but for a website.
+#
+#   Why not an IP allowlist or a VPN: the operator works from constantly
+#   changing IPs and from behind assorted third-party VPNs, so there is nothing
+#   stable to allowlist, and phones permit only ONE active VPN tunnel at a time
+#   (so a dedicated admin tunnel means disconnecting whatever else is running).
+#   mTLS is IP-independent and needs no second tunnel.
+#
+#   The certificate is NOT a replacement for the password or TOTP — it is the
+#   outer network gate. A stolen laptop still cannot log in.
+#
+# USAGE
+#   fd-mtls init                      # create the CA (once)
+#   fd-mtls issue <name> [--days N]   # issue a client cert, print the .p12 path
+#   fd-mtls list                      # list issued certs and their expiry
+#   fd-mtls revoke <name>             # revoke (regenerates the trust bundle)
+#   fd-mtls bundle                    # print the CA bundle path for Caddy
+#   fd-mtls caddy-snippet             # print the Caddy config to apply
+#
+# The CA private key never leaves this host. Client keys are generated here and
+# delivered as a password-protected PKCS#12 (.p12) file, which is the format
+# both macOS Keychain and iOS configuration profiles import natively.
+
+set -euo pipefail
+
+# Инвариант локали (BKP-F6 / §6.18 / §3.48). Диапазоны в bash-регексах
+# сравниваются по КОЛЛАЦИИ, а не по кодам символов, поэтому под en_US.UTF-8
+# `[a-zA-Z0-9]` в `validate_name` принимает не только латиницу: диакритика
+# (`é`, `ü`) сортируется ВНУТРИ диапазона a–z. Имя устройства становится именем
+# файла в clients/ и CN сертификата — валидатор, написанный чтобы пропускать
+# только «скучные» имена, начинал пропускать неожиданное, и зависело это от
+# переменной окружения того, кто запустил хелпер.
+#
+# В sudoers этого хелпера НЕТ (инвариант 8 в docs/map/security.md: выпуск
+# сертификатов — рука оператора по SSH, панель к нему не ходит), поэтому цена
+# ниже, чем у шести sudoers-хелперов, — но чинится это одной строкой.
+# Побочно пин делает детерминированным и разбор дат openssl.
+export LC_ALL=C
+
+FD_MTLS_DIR="${FD_MTLS_DIR:-/etc/frostdeploy/mtls}"
+CA_KEY="${FD_MTLS_DIR}/ca.key"
+CA_CRT="${FD_MTLS_DIR}/ca.crt"
+CA_SRL="${FD_MTLS_DIR}/ca.srl"
+CLIENTS_DIR="${FD_MTLS_DIR}/clients"
+REVOKED_FILE="${FD_MTLS_DIR}/revoked"
+BUNDLE="${FD_MTLS_DIR}/trusted-clients.pem"
+# Public index of issued devices, so the panel UI can show "какие сертификаты
+# выданы и когда истекают" without reading clients/ — that directory is 0700
+# because it holds the private keys and .p12 exports. Device names and expiry
+# dates are not secrets; the keys are.
+MANIFEST="${FD_MTLS_DIR}/clients.json"
+
+CA_DAYS="${CA_DAYS:-3650}"
+CLIENT_DAYS_DEFAULT="${CLIENT_DAYS:-825}" # Apple refuses TLS certs valid >825 days
+
+C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_RED='\033[0;31m'; C_CYAN='\033[0;36m'; C_OFF='\033[0m'
+log_ok()   { echo -e "${C_GREEN}✓${C_OFF} $*"; }
+log_warn() { echo -e "${C_YELLOW}!${C_OFF} $*"; }
+log_err()  { echo -e "${C_RED}✗${C_OFF} $*" >&2; }
+log_info() { echo -e "${C_CYAN}→${C_OFF} $*"; }
+
+require_openssl() {
+  command -v openssl >/dev/null 2>&1 || { log_err "openssl не найден"; exit 1; }
+}
+
+require_ca() {
+  [[ -f "$CA_KEY" && -f "$CA_CRT" ]] || {
+    log_err "CA не инициализирован. Выполните: fd-mtls init"
+    exit 1
+  }
+  ensure_perms
+}
+
+# Self-heal the permissions on every run. A CA created before the 0700→0755 fix
+# would leave the bundle unreadable to Caddy and to the panel, and `init` refuses
+# to touch an existing CA — so the repair has to happen here.
+ensure_perms() {
+  chmod 755 "$FD_MTLS_DIR" 2>/dev/null || true
+  chmod 700 "$CLIENTS_DIR" 2>/dev/null || true
+  chmod 600 "$CA_KEY" 2>/dev/null || true
+  chmod 644 "$CA_CRT" 2>/dev/null || true
+  [[ -f "$BUNDLE" ]] && chmod 644 "$BUNDLE" 2>/dev/null || true
+  return 0
+}
+
+# Names become filenames and a certificate CN — keep them boring.
+validate_name() {
+  local name="$1"
+  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$ ]] || {
+    log_err "Недопустимое имя '${name}'. Разрешены латиница, цифры, дефис и подчёркивание (до 63 символов)."
+    exit 1
+  }
+}
+
+cmd_init() {
+  require_openssl
+  if [[ -f "$CA_KEY" ]]; then
+    log_warn "CA уже существует: ${CA_CRT}"
+    log_warn "Переинициализация сделает НЕДЕЙСТВИТЕЛЬНЫМИ все выданные сертификаты."
+    log_warn "Если это действительно нужно — удалите ${FD_MTLS_DIR} вручную."
+    exit 1
+  fi
+
+  # 0755 on the directory, NOT 0700. Two unprivileged services must reach the
+  # trust bundle inside it: Caddy (user `caddy`) reads it to verify handshakes,
+  # and the panel (user `frostdeploy`) stats it to refuse enabling mTLS when the
+  # bundle is missing. With 0700 both silently fail — Caddy rejects the config
+  # and the panel reports "CA not initialised" forever, whatever is on disk.
+  #
+  # Nothing secret lives at this level: ca.crt and the bundle are public by
+  # definition (they are what a client validates against). Every private key is
+  # protected individually — ca.key at 0600, and clients/ stays 0700 because it
+  # holds the per-device keys and .p12 exports.
+  install -d -m 755 "$FD_MTLS_DIR"
+  install -d -m 700 "$CLIENTS_DIR"
+
+  # ECDSA P-256: universally supported (incl. iOS/macOS), small, fast.
+  openssl ecparam -name prime256v1 -genkey -noout -out "$CA_KEY" 2>/dev/null
+  chmod 600 "$CA_KEY"
+
+  openssl req -new -x509 -key "$CA_KEY" -out "$CA_CRT" -days "$CA_DAYS" -sha256 \
+    -subj "/CN=FrostDeploy Admin Client CA/O=FrostDeploy" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+  chmod 644 "$CA_CRT"
+
+  echo "01" > "$CA_SRL"
+  : > "$REVOKED_FILE"
+  rebuild_bundle
+
+  log_ok "CA создан: ${CA_CRT}"
+  log_info "Срок действия CA: ${CA_DAYS} дней"
+  log_info "Приватный ключ CA (никогда не покидает этот сервер): ${CA_KEY}"
+  echo
+  log_info "Дальше: fd-mtls issue macbook"
+}
+
+# This file is the ALLOWLIST of per-device leaf certificates, not a CA bundle.
+#
+# Caddy consumes two separate things (see caddy-config.ts):
+#   ca.crt              → tls.ca_pool.source.file — validates the chain
+#   trusted-clients.pem → tls.client_auth.verifier.leaf — this allowlist
+#
+# Why both: chain validation alone can never revoke anything. Every certificate
+# the CA ever signed keeps verifying forever, so deleting the server-side copy
+# would report success while the stolen laptop kept its access. The leaf verifier
+# is what makes `revoke` mean something.
+#
+# (A tempting shortcut — put the leaves in the CA pool and drop the CA — does NOT
+# work. Tested against Caddy 2.11.4: a valid, pinned leaf was rejected. Caddy's
+# ca_pool is strictly for chain building, so the leaf verifier is the supported
+# mechanism, not an optional extra.)
+#
+# Consequence to remember: the file changes on every issue/revoke while the
+# rendered Caddy JSON stays identical, so a plain reload is a no-op and the old
+# certificate keeps working. The panel forces the reload with
+# `Cache-Control: must-revalidate`; by hand it is `systemctl reload caddy`.
+rebuild_bundle() {
+  : > "${BUNDLE}.tmp"
+  chmod 644 "${BUNDLE}.tmp"
+  local crt
+  for crt in "$CLIENTS_DIR"/*.crt; do
+    [[ -e "$crt" ]] || continue
+    cat "$crt" >> "${BUNDLE}.tmp"
+  done
+  mv "${BUNDLE}.tmp" "$BUNDLE"
+  rebuild_manifest
+}
+
+# JSON built with printf, not a heredoc: device names are already constrained by
+# validate_name to [A-Za-z0-9_-], so no escaping is needed, and openssl's date
+# output is ASCII. Written atomically because the panel reads it concurrently.
+rebuild_manifest() {
+  local first=1 crt name not_after
+  {
+    printf '{\n  "clients": ['
+    for crt in "$CLIENTS_DIR"/*.crt; do
+      [[ -e "$crt" ]] || continue
+      name="$(basename "$crt" .crt)"
+      not_after="$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | cut -d= -f2)"
+      [[ "$first" -eq 1 ]] && first=0 || printf ','
+      printf '\n    {"name": "%s", "notAfter": "%s"}' "$name" "$not_after"
+    done
+    [[ "$first" -eq 0 ]] && printf '\n  '
+    printf '],\n  "revoked": ['
+    first=1
+    if [[ -s "$REVOKED_FILE" ]]; then
+      while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        [[ "$first" -eq 1 ]] && first=0 || printf ','
+        printf '"%s"' "$name"
+      done < "$REVOKED_FILE"
+    fi
+    printf ']\n}\n'
+  } > "${MANIFEST}.tmp"
+  chmod 644 "${MANIFEST}.tmp"
+  mv "${MANIFEST}.tmp" "$MANIFEST"
+}
+
+cmd_issue() {
+  require_openssl
+  require_ca
+  local name="${1:?имя устройства, например: macbook}"
+  validate_name "$name"
+  shift || true
+
+  local days="$CLIENT_DAYS_DEFAULT"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --days) days="${2:?}"; shift 2 ;;
+      *) log_err "Неизвестный аргумент: $1"; exit 1 ;;
+    esac
+  done
+
+  # Повторная выдача под ранее отозванным именем — нормальный сценарий: устройство
+  # переустановили, установка сорвалась, имя хочется вернуть прежнее. Раньше это
+  # запрещалось «чтобы не путать записи», но именно оно мешало починить неудачную
+  # установку под тем же именем. Новый сертификат — это другой ключ и другой
+  # серийник; отозванный лист уже удалён из bundle, так что коллизии нет. Просто
+  # убираем имя из журнала отозванных: оно снова живое.
+  if grep -qxF "$name" "$REVOKED_FILE" 2>/dev/null; then
+    grep -vxF "$name" "$REVOKED_FILE" > "${REVOKED_FILE}.tmp" 2>/dev/null || true
+    mv "${REVOKED_FILE}.tmp" "$REVOKED_FILE"
+    log_info "Имя '${name}' было отозвано — возвращаю его в оборот (новый ключ, новый серийник)."
+  fi
+
+  local key="${CLIENTS_DIR}/${name}.key"
+  local csr="${CLIENTS_DIR}/${name}.csr"
+  local crt="${CLIENTS_DIR}/${name}.crt"
+  local p12="${CLIENTS_DIR}/${name}.p12"
+
+  if [[ -f "$crt" ]]; then
+    log_err "Сертификат '${name}' уже существует. Сначала отзовите его: fd-mtls revoke ${name}"
+    exit 1
+  fi
+
+  openssl ecparam -name prime256v1 -genkey -noout -out "$key" 2>/dev/null
+  chmod 600 "$key"
+
+  openssl req -new -key "$key" -out "$csr" -sha256 \
+    -subj "/CN=${name}/O=FrostDeploy Admin" 2>/dev/null
+
+  # extendedKeyUsage=clientAuth is what makes this a CLIENT cert; without it
+  # Caddy's verifier rejects it and the browser may not even offer it.
+  openssl x509 -req -in "$csr" -CA "$CA_CRT" -CAkey "$CA_KEY" \
+    -CAserial "$CA_SRL" -out "$crt" -days "$days" -sha256 \
+    -extfile <(printf 'keyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nbasicConstraints=critical,CA:FALSE\n') \
+    2>/dev/null
+  chmod 644 "$crt"
+  rm -f "$csr"
+
+  # A .p12 export password is mandatory on iOS, and macOS prompts for it on
+  # import. Generated rather than chosen so it is never a reused human password.
+  local p12pass
+  p12pass="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)"
+
+  # -legacy + PBE-SHA1-3DES + macalg sha1 — ОБЯЗАТЕЛЬНО, иначе .p12 не встаёт на
+  # Apple. OpenSSL 3 по умолчанию шифрует PKCS#12 как PBES2/AES-256-CBC с MAC
+  # SHA-256, а Security.framework (и `security import`, и двойной клик, и iOS)
+  # такой контейнер читать не умеет — падает с «MAC verification failed» даже на
+  # ВЕРНОМ пароле. Проверено на живом стенде: openssl открывал файл обоими
+  # паролями, а macOS отказывал. Из-за этого mTLS не поднимался на Mac/iPhone ни
+  # разу с первого релиза (QA F-24) — сертификат физически неимпортируем.
+  #
+  # Легаси-формат (RC2/3DES, SHA-1) криптографически слабее, но это защита
+  # ФАЙЛА на пути «сервер → устройство», а не самого ключа; на устройстве ключ
+  # хранит уже Keychain. Совместимость здесь важнее, и так делают все, кто
+  # раздаёт .p12 на Apple.
+  openssl pkcs12 -export -legacy -macalg sha1 \
+    -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES \
+    -out "$p12" -inkey "$key" -in "$crt" -certfile "$CA_CRT" \
+    -name "FrostDeploy — ${name}" -passout "pass:${p12pass}" 2>/dev/null
+  chmod 600 "$p12"
+
+  # The pool is the allowlist, so a new certificate is not accepted until it is
+  # in the bundle. Skipping this was the reason `issue` alone had no effect.
+  rebuild_bundle
+
+  local expiry
+  expiry="$(openssl x509 -in "$crt" -noout -enddate | cut -d= -f2)"
+
+  echo
+  log_ok "Сертификат для '${name}' выпущен"
+  echo
+  echo -e "  Файл:           ${C_CYAN}${p12}${C_OFF}"
+  echo -e "  Пароль файла:   ${C_YELLOW}${p12pass}${C_OFF}"
+  echo -e "  Действует до:   ${expiry}"
+  echo
+  log_warn "Пароль показан ОДИН раз — сохраните его в менеджере паролей."
+  echo
+
+  # Адрес сервера для scp. hostname -I даёт первый адрес — обычно он и есть
+  # публичный; если у сервера их несколько, оператор подставит нужный сам.
+  local host_ip
+  host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  [[ -n "$host_ip" ]] || host_ip="<адрес-сервера>"
+  local base
+  base="$(basename "$p12")"
+
+  echo "═══════════════════════════════════════════════════════════════════"
+  echo " macOS — выполните ЭТИ ДВЕ КОМАНДЫ на своём компьютере (не на сервере)"
+  echo "═══════════════════════════════════════════════════════════════════"
+  echo
+  echo "  1) забрать файл:"
+  echo -e "     ${C_CYAN}scp root@${host_ip}:${p12} ~/Downloads/${C_OFF}"
+  echo
+  echo "  2) установить сертификат ВМЕСТЕ С КЛЮЧОМ в связку login:"
+  echo -e "     ${C_CYAN}security import ~/Downloads/${base} \\\\${C_OFF}"
+  echo -e "     ${C_CYAN}  -k ~/Library/Keychains/login.keychain-db -P '${p12pass}'${C_OFF}"
+  echo
+  echo "  3) ПРОВЕРИТЬ, что удостоверение на месте (обязательно перед включением):"
+  echo -e "     ${C_CYAN}security find-identity | grep -q ${name} && echo OK || echo НЕТ${C_OFF}"
+  echo "     Должно напечатать OK — значит пара «сертификат+ключ» в связке."
+  echo
+  log_info "В Keychain у сертификата будет пометка «не доверено» — это НОРМАЛЬНО и"
+  log_info "ничему не мешает: доверять своему CA на устройстве для клиентского"
+  log_info "сертификата не нужно, браузер предлагает его по издателю. Не пугайтесь её."
+  echo
+  log_warn "НЕ устанавливайте двойным щелчком: OpenSSL 3 пишет .p12 в формате, который"
+  log_warn "Apple не умеет импортировать (падает «MAC verification failed» даже на"
+  log_warn "верном пароле). Команда 'security import' выше кладёт пару в login — верно."
+  echo
+  echo "───────────────────────────────────────────────────────────────────"
+  echo " iOS — отправьте .p12 себе (AirDrop / «Файлы») и откройте"
+  echo "───────────────────────────────────────────────────────────────────"
+  echo "  Настройки → «Профиль загружен» → Установить → введите пароль файла."
+  echo "  Доверять корневому CA НЕ требуется: для клиентского сертификата это"
+  echo "  не нужно, Safari предлагает его по издателю. Профиль сразу рабочий."
+  echo
+  echo "Затем откройте панель — браузер спросит, каким сертификатом представиться."
+  echo
+  log_warn "ПОРЯДОК КРИТИЧЕН: сначала установите сертификат и убедитесь шагом 3,"
+  log_warn "что 'find-identity' его видит. ТОЛЬКО ПОСЛЕ включайте проверку в панели:"
+  log_info "  Безопасность → Доступ по сертификату (mTLS) → Включить"
+  log_warn "Включение до установки сертификата закроет доступ к панели по домену"
+  log_warn "(выход есть всегда: SSH-туннель к 127.0.0.1:9000 идёт мимо проверки)."
+}
+
+cmd_list() {
+  require_ca
+  local found=0
+  printf '%-20s %-28s %s\n' "УСТРОЙСТВО" "ДЕЙСТВУЕТ ДО" "СТАТУС"
+  for crt in "$CLIENTS_DIR"/*.crt; do
+    [[ -e "$crt" ]] || continue
+    found=1
+    local name expiry status
+    name="$(basename "$crt" .crt)"
+    expiry="$(openssl x509 -in "$crt" -noout -enddate | cut -d= -f2)"
+    if openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+      if openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null 2>&1; then
+        status="активен"
+      else
+        status="истекает в течение 30 дней"
+      fi
+    else
+      status="ИСТЁК"
+    fi
+    printf '%-20s %-28s %s\n' "$name" "$expiry" "$status"
+  done
+  [[ "$found" -eq 1 ]] || echo "(сертификатов нет — выпустите первый: fd-mtls issue macbook)"
+
+  if [[ -s "$REVOKED_FILE" ]]; then
+    echo
+    echo "Отозваны:"
+    sed 's/^/  - /' "$REVOKED_FILE"
+  fi
+}
+
+cmd_revoke() {
+  require_ca
+  local name="${1:?имя устройства}"
+  validate_name "$name"
+
+  local crt="${CLIENTS_DIR}/${name}.crt"
+  [[ -f "$crt" ]] || { log_err "Сертификат '${name}' не найден"; exit 1; }
+
+  # Per-device certs exist precisely so one can be killed without touching the
+  # others. This is why the install instructions say never to copy a .p12
+  # between devices.
+  rm -f "$crt" "${CLIENTS_DIR}/${name}.key" "${CLIENTS_DIR}/${name}.p12"
+  grep -qxF "$name" "$REVOKED_FILE" 2>/dev/null || echo "$name" >> "$REVOKED_FILE"
+  # Drops the leaf from the trust pool — this is what actually ends the access.
+  rebuild_bundle
+
+  log_ok "Сертификат '${name}' отозван и удалён с сервера"
+  log_warn "Каждое устройство имеет свой сертификат, поэтому остальные продолжают работать."
+  log_info "Файл на самом устройстве стоит удалить вручную (Keychain / профиль iOS)."
+  echo
+  log_warn "Отзыв вступит в силу ПОСЛЕ перезагрузки конфига Caddy — файл доверия"
+  log_warn "читается один раз, при применении конфига. Нажмите «Применить сейчас»"
+  log_warn "в панели (Безопасность → Доступ по сертификату) либо вручную:"
+  echo "    systemctl reload caddy"
+  log_info "Проверить, что доступ закрыт: curl -sv --cert <старый.crt> ... должен"
+  log_info "получить отказ на этапе TLS-рукопожатия."
+}
+
+cmd_bundle() {
+  require_ca
+  echo "$BUNDLE"
+}
+
+cmd_caddy_snippet() {
+  require_ca
+  cat <<EOF
+# Caddy: require a client certificate on the panel's host.
+#
+# Applied automatically by FrostDeploy when panel_mtls_enabled=true in settings
+# (see server/src/pipeline/caddy-config.ts). Shown here for reference and for
+# manual/emergency configuration.
+#
+# 'require_and_verify' means the TLS handshake FAILS without a valid client
+# certificate — the login form is never served, so there is nothing to brute
+# force. Only the panel host gets this; the CMS portal stays public because
+# clients must reach it from arbitrary devices.
+#
+# The pem_file holds the per-device LEAF certificates, not the CA, so that
+# revocation works — see rebuild_bundle() for why. Reload Caddy after any
+# issue/revoke; the file is read at config load time.
+
+<panel-domain> {
+    tls {
+        client_auth {
+            mode require_and_verify
+            trust_pool file {
+                pem_file ${BUNDLE}
+            }
+        }
+    }
+    reverse_proxy 127.0.0.1:9000
+}
+EOF
+}
+
+usage() {
+  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-}" in
+  init)           shift; cmd_init "$@" ;;
+  issue)          shift; cmd_issue "$@" ;;
+  list)           shift; cmd_list "$@" ;;
+  revoke)         shift; cmd_revoke "$@" ;;
+  bundle)         shift; cmd_bundle "$@" ;;
+  caddy-snippet)  shift; cmd_caddy_snippet "$@" ;;
+  ""|-h|--help)   usage ;;
+  *)              log_err "Неизвестная команда: $1"; echo; usage; exit 1 ;;
+esac

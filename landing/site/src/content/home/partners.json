@@ -1,0 +1,50 @@
+[
+  {
+    "id": "next-js",
+    "name": "Next.js",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "astro",
+    "name": "Astro",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "nuxt",
+    "name": "Nuxt",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "sveltekit",
+    "name": "SvelteKit",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "remix",
+    "name": "Remix",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "vite",
+    "name": "Vite",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "python",
+    "name": "Python",
+    "logo": "",
+    "href": ""
+  },
+  {
+    "id": "статика",
+    "name": "статика",
+    "logo": "",
+    "href": ""
+  }
+]

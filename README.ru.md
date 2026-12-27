@@ -19,7 +19,7 @@
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/ARTFROST1/FreimDeploy?include_prereleases&sort=semver&style=for-the-badge&label=release&color=38bdf8&logo=github&logoColor=white"></a>
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases"><img alt="Загрузки" src="https://img.shields.io/github/downloads/ARTFROST1/FreimDeploy/total?style=for-the-badge&label=downloads&color=22c55e"></a>
   <img alt="Время установки" src="https://img.shields.io/badge/установка-~10_минут-6366f1?style=for-the-badge">
-  <a href="LICENSE"><img alt="Лицензия" src="https://img.shields.io/badge/license-proprietary-64748b?style=for-the-badge"></a>
+  <a href="LICENSE"><img alt="Лицензия" src="https://img.shields.io/badge/license-MIT-64748b?style=for-the-badge"></a>
   <a href="https://github.com/ARTFROST1/FreimSite"><img alt="Шаблон сайта: FreimSite" src="https://img.shields.io/badge/site_template-FreimSite-111316?style=for-the-badge"></a>
 </p>
 
@@ -379,8 +379,7 @@ flowchart LR
 <details>
 <summary><b>Исходный код открыт?</b></summary>
 
-Нет. Этот репозиторий распространяет установщик и готовые сборки, исходный код закрыт. Обновления
-подписаны и проверяются автоматически перед установкой.
+Да. [Исходный код](CONTRIBUTING.md) открыт по лицензии MIT. Обновления подписаны и проверяются перед установкой.
 
 </details>
 
@@ -388,7 +387,7 @@ flowchart LR
 
 ## Документация
 
-Всё, что нужно, чтобы пользоваться Freim Deploy без доступа к исходному коду, лежит в
+Всё, что нужно, чтобы пользоваться Freim Deploy, лежит в
 **[docs/](docs/)** (на английском):
 
 | Документ | О чём |
@@ -416,8 +415,9 @@ systemd для процессов. Никаких контейнеров, орк
 
 ## Лицензия
 
-Проприетарная — см. [LICENSE](LICENSE). Установщик открыт, чтобы его можно было прочитать до
-запуска; исходный код приложения не распространяется.
+Лицензия MIT описана в [LICENSE](LICENSE).
+
+Инструкции по локальной сборке и тестам есть в [руководстве для контрибьюторов](CONTRIBUTING.md).
 
 <div align="center">
 <br>

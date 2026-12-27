@@ -1,0 +1,50 @@
+{
+  "name": "astro-starter",
+  "engines": {
+    "node": ">=22.23.4 <23"
+  },
+  "type": "module",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Production-grade Astro 7 starter: SEO, analytics, islands, content collections. Reusable skeleton for client sites.",
+  "scripts": {
+    "dev": "astro dev",
+    "generate:content-schema": "tsx scripts/generate-content-schema.ts",
+    "prebuild": "npm run generate:content-schema",
+    "build": "astro build",
+    "postbuild": "node scripts/indexnow-notify.mjs",
+    "build:demo": "node scripts/build-demo.mjs",
+    "stats:github": "node scripts/fetch-github-stats.mjs",
+    "build:og": "node scripts/build-og.mjs",
+    "build:site": "npm run build && npm run build:demo",
+    "preview": "astro preview",
+    "check": "astro check",
+    "lint": "astro check",
+    "typecheck": "astro check",
+    "test": "npm run build && vitest run && npm run test:smoke",
+    "test:smoke": "node scripts/smoke.mjs",
+    "audit:anchors": "node scripts/anchor-audit.mjs",
+    "assets:orphans": "node scripts/find-orphan-assets.mjs",
+    "build:icons": "node scripts/build-brand-icons.mjs"
+  },
+  "dependencies": {
+    "@astrojs/markdown-satteri": "0.3.4",
+    "@astrojs/sitemap": "3.7.3",
+    "@tailwindcss/vite": "^4.0.0",
+    "astro": "^7.4.1",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.0.0",
+    "tailwindcss": "^4.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.0",
+    "@types/jsdom": "^28.0.3",
+    "jsdom": "^29.1.1",
+    "playwright": "1.62.1",
+    "sharp": "^0.35.5",
+    "tsx": "^4.23.1",
+    "typescript": "^5.7.0",
+    "vitest": "^5.0.5"
+  }
+}

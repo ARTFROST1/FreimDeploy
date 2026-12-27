@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+#
+# fd-install-unit — root-owned VALIDATING installer for fd-*.service units.
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-install-unit.
+#
+# ─── Why this file exists (audit finding C-3, CRITICAL, confirmed exploitable) ─
+#
+# The old sudoers grant was:
+#
+#     frostdeploy ALL=(root) NOPASSWD: /usr/bin/tee /etc/systemd/system/fd-*.service
+#
+# The glob bounds the FILENAME. The unit's CONTENT arrives on stdin, where
+# sudoers cannot constrain it at all. So any code running as the SSH/panel user
+# — including a `postinstall` script from an untrusted deployed repository —
+# could write a unit with `User=root` plus an arbitrary `ExecStart`, then
+# `sudo systemctl start fd-pwn` and get uid 0. From root it reads ENCRYPTION_KEY
+# out of .env, which decrypts every SSH key in the DB: root on every managed
+# server in the fleet.
+#
+# This helper is the replacement. It is the ONLY thing the whitelist lets the
+# panel user run as root for unit installation, and it re-validates everything
+# sudoers cannot:
+#
+#   * unit name must match ^fd-[a-z0-9-]+$        (no traversal, no other units)
+#   * an explicit non-root User= is REQUIRED      (no implicit root default)
+#   * User=/Group= must not resolve to uid/gid 0  (checked via getent, not text)
+#   * escalation directives are rejected outright (ExecStartPre/Post, ambient
+#     capabilities, PermissionsStartOnly, SupplementaryGroups, …)
+#   * every filesystem directive (ReadWritePaths, WorkingDirectory,
+#     EnvironmentFile, …) must resolve INSIDE an allowed project root
+#   * anything that is not a comment, a known section or Key=Value is rejected
+#
+# Then it installs 0644 root:root and runs `systemctl daemon-reload` itself, so
+# the whitelist does not need to grant `daemon-reload` separately either.
+#
+# ─── Usage (this is the contract server/src/pipeline/systemd-unit.ts must use) ─
+#
+#   render unit | sudo /usr/local/lib/frostdeploy/fd-install-unit fd-<project>
+#   sudo /usr/local/lib/frostdeploy/fd-install-unit --remove fd-<project>
+#
+#   Install mode reads the unit body on stdin (max 64 KiB) and does the
+#   daemon-reload. Remove mode stops+disables the unit, deletes the file and
+#   reloads. Both are idempotent.
+#
+# ─── A note on sudoers globs, so the old hole is not reintroduced ─────────────
+#
+# sudo matches the argument spec with fnmatch() against the user's arguments
+# JOINED INTO ONE STRING, and WITHOUT FNM_PATHNAME — so `*` matches both spaces
+# and `/`. Two consequences that bit this project:
+#
+#   1. `chown -R fd-app-* /srv/frostdeploy/*` authorises
+#      `chown -R fd-app-x /srv/frostdeploy/../../etc` — the `*` eats the `/..`.
+#   2. A trailing `*` swallows EXTRA arguments: `useradd … fd-app-*` authorises
+#      `useradd … fd-app-x -o -u 0`, i.e. a second uid-0 account.
+#
+# That is why the replacement whitelist grants argument-less entries for these
+# two helpers (any args allowed — the helper validates them itself in code)
+# instead of trying to express the constraint as a glob.
+#
+set -euo pipefail
+
+# Инвариант локали (BKP-F6, docs/map/security.md). Диапазоны в bash-регексах
+# сравниваются по КОЛЛАЦИИ локали, а не по кодам символов: под en_US.UTF-8
+# (дефолт Debian) glibc сортирует aAbBcC…, и `^fd-[a-z0-9-]+$` в проверке имени
+# юнита (как и `[a-z_][a-z0-9_-]*` у значения User=) начинает принимать
+# заглавные — то есть валидатор становится добрее, чем написано. Пин возвращает
+# диапазонам смысл «по байтам».
+export LC_ALL=C
+
+UNIT_DIR="/etc/systemd/system"   # hardcoded on purpose: never take this from
+                                 # the environment, sudo-invoked root helper.
+BASE_DIRS_FILE="/etc/frostdeploy/base-dirs"
+DEFAULT_BASE_DIR="/srv/frostdeploy"
+ENV_SNAPSHOT_DIR="/etc/frostdeploy/service-env"
+MAX_BYTES=65536
+
+die() { echo "fd-install-unit: $1" >&2; exit 1; }
+
+[[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+
+# ─── Allowed project roots ───────────────────────────────────────────────────
+# Written by harden-host.sh. Root-owned; one absolute path per line.
+allowed_roots=()
+if [[ -f "${BASE_DIRS_FILE}" ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="${line// /}"
+    [[ -n "${line}" && "${line}" == /* ]] && allowed_roots+=("${line%/}")
+  done < "${BASE_DIRS_FILE}"
+fi
+[[ ${#allowed_roots[@]} -gt 0 ]] || allowed_roots=("${DEFAULT_BASE_DIR}")
+
+# A path is allowed when its canonical form is strictly inside one of the roots.
+# realpath -m resolves the existing prefix (so a symlink cannot be used to
+# escape) without requiring the leaf to exist yet — units are installed before
+# the first release directory appears.
+path_allowed() {
+  local p canon root
+  p="$1"
+  [[ "${p}" == /* ]] || return 1
+  canon="$(realpath -m -- "${p}")" || return 1
+  for root in "${allowed_roots[@]}"; do
+    [[ "${canon}" == "${root}" || "${canon}" == "${root}"/* ]] && return 0
+  done
+  return 1
+}
+
+validate_name() {
+  local name="$1"
+  [[ "${name}" =~ ^fd-[a-z0-9-]+$ ]] || die "refusing unit name '${name}' (expected ^fd-[a-z0-9-]+$)"
+  [[ ${#name} -le 64 ]] || die "unit name too long: '${name}'"
+}
+
+# ─── Remove mode ─────────────────────────────────────────────────────────────
+if [[ "${1:-}" == "--remove" ]]; then
+  [[ $# -eq 2 ]] || die "usage: fd-install-unit --remove <fd-name>"
+  validate_name "$2"
+  systemctl stop "$2" >/dev/null 2>&1 || true
+  systemctl disable "$2" >/dev/null 2>&1 || true
+  rm -f -- "${UNIT_DIR}/$2.service"
+  rm -f -- "${ENV_SNAPSHOT_DIR}/$2.env"
+  systemctl daemon-reload
+  echo "fd-install-unit: removed $2.service"
+  exit 0
+fi
+
+[[ $# -eq 1 ]] || die "usage: fd-install-unit <fd-name>   (unit body on stdin)"
+UNIT_NAME="$1"
+validate_name "${UNIT_NAME}"
+
+# ─── The one product-owned unit ──────────────────────────────────────────────
+# fd-portal is the CMS client portal: part of FrostDeploy itself, not a deployed
+# project, so its paths legitimately live outside the project roots (its code
+# ships in the release tree, its data and env in /var/lib). The project-root
+# allowlist would reject it, and widening base-dirs to cover /opt/frostdeploy is
+# the wrong fix — that file governs PROJECT units, and letting one point at the
+# panel's own tree is exactly the escalation we are closing.
+#
+# Granting these two roots for this one unit name adds no privilege: the panel
+# already runs as the owner of both directories, so it can write there directly.
+# Everything that actually prevents escalation still applies — non-root User=,
+# no ExecStartPre/Post, no capability directives, exactly one ExecStart,
+# NoNewPrivileges cannot be turned off.
+if [[ "${UNIT_NAME}" == "fd-portal" ]]; then
+  allowed_roots+=("/opt/frostdeploy" "/var/lib/frostdeploy-portal")
+fi
+
+# ─── Read the unit body (bounded) ────────────────────────────────────────────
+TMP="$(mktemp /tmp/fd-unit.XXXXXX)"
+# shellcheck disable=SC2064  # expand TMP now: it must be removed even on die
+trap "rm -f '${TMP}'" EXIT
+head -c "$((MAX_BYTES + 1))" > "${TMP}"
+[[ -s "${TMP}" ]] || die "empty unit body on stdin"
+[[ "$(wc -c < "${TMP}")" -le "${MAX_BYTES}" ]] || die "unit body larger than ${MAX_BYTES} bytes"
+# NUL bytes cannot appear in a systemd unit and would hide content from the
+# line-based validation below (bash drops them silently while reading).
+if [[ "$(tr -d '\000' < "${TMP}" | wc -c)" -ne "$(wc -c < "${TMP}")" ]]; then
+  die "unit body contains NUL bytes"
+fi
+
+# ─── Directives that are rejected outright ───────────────────────────────────
+# Anything that can run code as a different user than User=, raise privileges
+# back up, or reshape the mount namespace. Lowercased for the comparison.
+ALLOW_KEYS="
+description
+after
+type
+user
+group
+workingdirectory
+execstart
+restart
+restartsec
+environment
+environmentfile
+limitnofile
+memorymax
+cpuquota
+nonewprivileges
+protectsystem
+protecthome
+privatetmp
+privatedevices
+protectkerneltunables
+protectkernelmodules
+protectkernellogs
+protectcontrolgroups
+protectclock
+protecthostname
+restrictsuidsgid
+restrictrealtime
+lockpersonality
+systemcallarchitectures
+systemcallfilter
+umask
+removeipc
+readwritepaths
+syslogidentifier
+standardoutput
+standarderror
+wantedby
+"
+
+# Directives whose value(s) are filesystem paths that must stay in-tree.
+PATH_KEYS="
+readwritepaths
+readonlypaths
+inaccessiblepaths
+workingdirectory
+environmentfile
+"
+
+ALLOWED_SECTIONS="[unit] [service] [install]"
+
+current_section=""
+has_user=false
+has_no_new_privileges=false
+user_value=""
+exec_start_count=0
+environment_file_count=0
+environment_file_source=""
+working_directory=""
+line_no=0
+
+while IFS= read -r raw || [[ -n "${raw}" ]]; do
+  line_no=$((line_no + 1))
+  line="${raw%$'\r'}"
+  trimmed="${line#"${line%%[![:space:]]*}"}"       # ltrim
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}" # rtrim
+
+  [[ -z "${trimmed}" ]] && continue
+  [[ "${trimmed}" == \#* || "${trimmed}" == \;* ]] && continue
+
+  # Section header
+  if [[ "${trimmed}" == \[*\] ]]; then
+    lower="${trimmed,,}"
+    [[ " ${ALLOWED_SECTIONS} " == *" ${lower} "* ]] \
+      || die "line ${line_no}: section ${trimmed} is not allowed"
+    current_section="${lower}"
+    continue
+  fi
+
+  [[ -n "${current_section}" ]] \
+    || die "line ${line_no}: directive appears before a section header"
+
+  # A continued line (systemd allows trailing '\') would let a denied directive
+  # hide on the next physical line. Refuse continuations entirely.
+  [[ "${trimmed}" == *\\ ]] && die "line ${line_no}: line continuations are not allowed"
+
+  [[ "${trimmed}" == *=* ]] || die "line ${line_no}: not a Key=Value line: '${trimmed}'"
+  key="${trimmed%%=*}"
+  value="${trimmed#*=}"
+  key="${key%"${key##*[![:space:]]}"}"             # rtrim key
+  value="${value#"${value%%[![:space:]]*}"}"       # ltrim value
+  [[ "${key}" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || die "line ${line_no}: bad directive name '${key}'"
+
+  lkey="${key,,}"
+
+  # systemd silently ignores many directives in the wrong section. Merely
+  # seeing User=/NoNewPrivileges= somewhere in the file is therefore not a
+  # security property: if they live in [Unit], ExecStart in [Service] still
+  # runs as root. Bind every accepted directive to the section where systemd
+  # actually interprets it.
+  case "${current_section}:${lkey}" in
+    "[unit]:description"|"[unit]:after"|"[install]:wantedby") ;;
+    "[service]:type"|"[service]:user"|"[service]:group"|\
+    "[service]:workingdirectory"|"[service]:execstart"|\
+    "[service]:restart"|"[service]:restartsec"|\
+    "[service]:environment"|"[service]:environmentfile"|\
+    "[service]:limitnofile"|"[service]:memorymax"|"[service]:cpuquota"|\
+    "[service]:nonewprivileges"|"[service]:protectsystem"|\
+    "[service]:protecthome"|"[service]:privatetmp"|\
+    "[service]:privatedevices"|"[service]:protectkerneltunables"|\
+    "[service]:protectkernelmodules"|"[service]:protectkernellogs"|\
+    "[service]:protectcontrolgroups"|"[service]:protectclock"|\
+    "[service]:protecthostname"|"[service]:restrictsuidsgid"|\
+    "[service]:restrictrealtime"|"[service]:lockpersonality"|\
+    "[service]:systemcallarchitectures"|"[service]:systemcallfilter"|\
+    "[service]:umask"|"[service]:removeipc"|"[service]:readwritepaths"|\
+    "[service]:syslogidentifier"|"[service]:standardoutput"|\
+    "[service]:standarderror") ;;
+    *) die "line ${line_no}: directive ${key} is not permitted in ${current_section}" ;;
+  esac
+
+  # 1. Fail-closed allowlist. Unknown systemd directives are root behaviour,
+  # not harmless metadata, and require an explicit review here.
+  if [[ $'\n'"${ALLOW_KEYS}" != *$'\n'"${lkey}"$'\n'* ]]; then
+    die "line ${line_no}: directive ${key} is not permitted"
+  fi
+
+  # 2. User / Group must be the dedicated account for this project.  Merely
+  # being non-root is insufficient: accounts such as postgres carry authority
+  # over unrelated service data.
+  if [[ "${lkey}" == "user" || "${lkey}" == "group" ]]; then
+    [[ "${value}" =~ ^[a-z_][a-z0-9_-]*$ ]] \
+      || die "line ${line_no}: ${key}=${value} is not a valid account name"
+    [[ "${value}" == "root" ]] && die "line ${line_no}: ${key}=root is not permitted"
+    if [[ "${lkey}" == "user" ]]; then
+      local_id="$(id -u -- "${value}" 2>/dev/null || true)"
+      [[ "${local_id}" == "0" ]] && die "line ${line_no}: User=${value} resolves to uid 0"
+      has_user=true
+      user_value="${value}"
+    else
+      local_gid="$(getent group -- "${value}" | cut -d: -f3 || true)"
+      [[ "${local_gid}" == "0" ]] && die "line ${line_no}: Group=${value} resolves to gid 0"
+      group_value="${value}"
+    fi
+    continue
+  fi
+
+  # 3. Numeric uid/gid forms
+  if [[ "${lkey}" == "uid" || "${lkey}" == "gid" ]]; then
+    die "line ${line_no}: ${key}= is not permitted (use User=/Group= with a name)"
+  fi
+
+  # 4. Filesystem directives must stay inside an allowed project root
+  if [[ $'\n'"${PATH_KEYS}" == *$'\n'"${lkey}"$'\n'* ]]; then
+    # EnvironmentFile may be prefixed with '-' (ignore-if-missing).
+    # Unquoted on purpose: systemd accepts several space-separated paths here.
+    # shellcheck disable=SC2086
+    for p in ${value}; do
+      p="${p#-}"
+      p="${p%\"}"; p="${p#\"}"
+      [[ -z "${p}" ]] && continue
+      path_allowed "${p}" \
+        || die "line ${line_no}: ${key}=${p} is outside the allowed project roots (${allowed_roots[*]})"
+      if [[ "${lkey}" == "environmentfile" ]]; then
+        environment_file_count=$((environment_file_count + 1))
+        environment_file_source="${p}"
+      elif [[ "${lkey}" == "workingdirectory" ]]; then
+        working_directory="${p}"
+      fi
+    done
+    continue
+  fi
+
+  # 5. Environment must not preload code or redirect the loader
+  if [[ "${lkey}" == "environment" ]]; then
+    case "${value,,}" in
+      *ld_preload=*|*ld_library_path=*|*ld_audit=*)
+        die "line ${line_no}: Environment= may not set LD_* loader variables" ;;
+    esac
+    continue
+  fi
+
+  # ExecStart prefixes are semantic privilege controls. In particular '+'
+  # ignores User=/Group=. Requiring '/' as the first byte excludes every
+  # prefix combination (+, !, !!, @, |, :) and relative/PATH executables.
+  if [[ "${lkey}" == "execstart" ]]; then
+    [[ "${value}" == /* ]] \
+      || die "line ${line_no}: ExecStart must begin with an absolute executable path (no systemd prefixes)"
+    exec_start_count=$((exec_start_count + 1))
+    continue
+  fi
+
+  # systemd opens file:/append:/truncate: log targets while still root.
+  if [[ "${lkey}" == "standardoutput" || "${lkey}" == "standarderror" ]]; then
+    [[ "${value,,}" == "journal" ]] || die "line ${line_no}: ${key} must be journal"
+    continue
+  fi
+
+  # 6. Protective directives may not be turned off
+  if [[ "${lkey}" == "nonewprivileges" ]]; then
+    case "${value,,}" in
+      yes|true|on|1) has_no_new_privileges=true ;;
+      *) die "line ${line_no}: NoNewPrivileges must stay enabled" ;;
+    esac
+    continue
+  fi
+
+done < "${TMP}"
+
+${has_user} || die "unit has no explicit User= — refusing (systemd would default to root)"
+${has_no_new_privileges} \
+  || die "unit has no enabled NoNewPrivileges= — refusing access to the panel account's sudo grants"
+[[ ${exec_start_count} -eq 1 ]] || die "unit must contain exactly one ExecStart= (found ${exec_start_count})"
+[[ ${environment_file_count} -eq 1 ]] \
+  || die "unit must contain exactly one EnvironmentFile= path (found ${environment_file_count})"
+
+# A base root may contain many tenants. "Somewhere under /srv/frostdeploy" is
+# therefore insufficient: an intermediate symlink could point from project A
+# to project B and root would snapshot B's secrets for A. Bind EnvironmentFile
+# to the same first path component as WorkingDirectory.
+if [[ "${UNIT_NAME}" == "fd-portal" ]]; then
+  [[ "$(realpath -m -- "${environment_file_source}")" == "/var/lib/frostdeploy-portal/portal.env" ]] \
+    || die "fd-portal EnvironmentFile must be /var/lib/frostdeploy-portal/portal.env"
+else
+  work_canon="$(realpath -m -- "${working_directory}")"
+  env_canon="$(realpath -m -- "${environment_file_source}")"
+  same_project=false
+  expected_user=""
+  for root in "${allowed_roots[@]}"; do
+    if [[ "${work_canon}" == "${root}/"* ]]; then
+      project_rel="${work_canon#"${root}/"}"
+      project_dir="${root}/${project_rel%%/*}"
+      expected_user="fd-${project_rel%%/*}"
+      expected_user="${expected_user:0:32}"
+      expected_user="${expected_user%-}"
+      if [[ "${env_canon}" == "${project_dir}/"* ]]; then
+        same_project=true
+        break
+      fi
+    fi
+  done
+  ${same_project} \
+    || die "EnvironmentFile and WorkingDirectory must belong to the same project"
+  [[ "${user_value}" == "${expected_user}" ]] \
+    || die "User=${user_value} does not match dedicated project account ${expected_user}"
+  [[ -z "${group_value:-}" || "${group_value}" == "${expected_user}" ]] \
+    || die "Group=${group_value} does not match dedicated project account ${expected_user}"
+fi
+
+# Copy through an O_NOFOLLOW descriptor into storage writable only by root.
+# A later replacement inside shared/env therefore cannot change what PID 1
+# reads on restart.
+install -d -o root -g root -m 0700 "${ENV_SNAPSHOT_DIR}"
+ENV_DEST="${ENV_SNAPSHOT_DIR}/${UNIT_NAME}.env"
+ENV_TMP="$(mktemp "${ENV_SNAPSHOT_DIR}/.${UNIT_NAME}.XXXXXX")"
+# shellcheck disable=SC2064 # expand both root-private names now.
+trap "rm -f '${TMP}' '${ENV_TMP}'" EXIT
+python3 - "${environment_file_source}" "${ENV_TMP}" <<'PY'
+import os
+import stat
+import sys
+
+source, destination = sys.argv[1], sys.argv[2]
+fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise SystemExit("EnvironmentFile source is not a regular file")
+    with os.fdopen(fd, "rb", closefd=False) as src, open(destination, "wb") as dst:
+        while chunk := src.read(1024 * 1024):
+            dst.write(chunk)
+finally:
+    os.close(fd)
+PY
+chmod 0600 "${ENV_TMP}"
+chown root:root "${ENV_TMP}"
+mv -f -- "${ENV_TMP}" "${ENV_DEST}"
+sed -i -E "s|^[[:space:]]*EnvironmentFile=.*$|EnvironmentFile=${ENV_DEST}|" "${TMP}"
+
+# ─── Install ─────────────────────────────────────────────────────────────────
+install -o root -g root -m 0644 "${TMP}" "${UNIT_DIR}/${UNIT_NAME}.service"
+systemctl daemon-reload
+echo "fd-install-unit: installed ${UNIT_NAME}.service (User=${user_value})"

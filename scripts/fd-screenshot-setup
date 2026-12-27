@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+#
+# fd-screenshot-setup — установка браузера для превью сайтов (ROADMAP §3.12).
+# Ставится harden-host.sh в /usr/local/bin, рядом с fd-mtls.
+#
+# ─── Почему это ОТДЕЛЬНАЯ команда, а не часть install.sh ──────────────────────
+#
+# Браузер весит 280 МБ распакованным. Решение владельца (2026-09-04): в
+# релизный тарбол он не едет — это +150–280 МБ к КАЖДОМУ релизу ради
+# необязательной картинки, и на парке, который обновляется по несколько раз в
+# неделю, эта цена платится снова и снова. Поэтому съёмка превью — best-effort:
+# браузера нет → превью нет, и это ШТАТНОЕ состояние, а не сбой установки
+# (см. packages/shared/src/constants/screenshot.ts).
+#
+# Команда остаётся ОПЕРАТОРСКОЙ: `--remove` вообще ничего, кроме руки
+# владельца, не запускает никогда, а `--install` — это по-прежнему то, что
+# набирают руками, когда автоматика ниже почему-то не справилась (мало
+# памяти, `--no-screenshots`, снесённый браузер, оффлайн apt) и превью нужны
+# прямо сейчас:
+#
+#     sudo fd-screenshot-setup --install
+#     sudo fd-screenshot-setup --remove
+#
+# С 06.09.2026 (решение владельца, ROADMAP §3.12) этот же `--install` зовёт
+# САМ `harden-host.sh` — на каждом `frostdeploy update` и при первой
+# установке, из самого КОНЦА того скрипта (секция 9, ПОСЛЕ verification
+# gate — закачка по сети не должна задерживать sshd/sudoers/ufw). Best-effort,
+# только на хосте панели (`--panel-host`), только при памяти от 1.5 ГиБ и
+# только если браузера и юзера ещё нет (`--status`). Продакшн 203.31.40.195
+# неделями стоял без превью именно потому, что ручной шаг был формально
+# обязателен, но фактически не гарантирован никем — автоматика закрывает
+# этот разрыв, а не заменяет ручной путь: он остаётся для восстановления и
+# для `--remove`. Отказ (`--no-screenshots` у harden-host.sh, или `--remove`
+# здесь) переживает следующий update файлом-сентинелом
+# `/etc/frostdeploy/no-screenshots` — иначе `sudo`, чистящий окружение,
+# и харднинг, ничего не помнящий о прошлом запуске, забыли бы решение
+# владельца немедленно.
+#
+# ─── Почему этого хелпера НЕТ в sudoers ──────────────────────────────────────
+#
+# Инвариант 1 карты docs/map/security.md: sudoers-набор — это валидирующие
+# хелперы, которых зовёт ПАНЕЛЬ. Панель этот файл не зовёт никогда — ни
+# раньше, ни сейчас: он ставит пакеты, качает 114 МБ по сети и заводит
+# unix-юзера — то есть делает ровно те вещи, которые скомпрометированная
+# панель не должна уметь запускать. Зовёт его `harden-host.sh`, а тот сам уже
+# root (запущен root'ом из `prepare-host.sh`/`frostdeploy update`) — грант
+# ему ничего не добавляет, модель та же, что у fd-mtls (инвариант 8).
+# Проверка `--status` (единственное, что интересно панели) отвечает на
+# вопрос «лежит ли файл по известному пути» — на него панель отвечает сама,
+# обычным stat, без всякого sudo.
+#
+# ─── Ubuntu: ловушка, ради которой эта половина скрипта и написана ───────────
+#
+# На Debian `apt-get install chromium` ставит НАСТОЯЩИЙ .deb из main.
+# На Ubuntu `apt install chromium-browser` (и `chromium` тоже) — переходная
+# обёртка, которая тянет SNAP. На headless-VDS это лишний snapd, сотня
+# мегабайт и ДРУГОЕ поведение песочницы: snap-confinement накладывается поверх
+# нашей и ведёт себя из-под системного юнита не так, как из шелла. Поэтому на
+# Ubuntu мы качаем `chrome-headless-shell` от Chrome for Testing по пину
+# версии и SHA256 — модель ровно как в build/fetch-vendor.sh: несовпадение
+# суммы = громкое падение и НИЧЕГО по целевому пути.
+#
+# ─── Почему пин живёт здесь, а не в build/vendor-pins.sh ─────────────────────
+#
+# vendor-pins.sh сорсится ИЗ СБОРКИ (build/fetch-vendor.sh) и в тарбол не
+# едет. Этот скрипт качает браузер НА ЧУЖОМ ХОСТЕ, спустя месяцы после сборки,
+# и читать ему там нечего. Единственный способ дать ему проверяемую сумму —
+# положить её в него самого. Цена честная: бамп версии браузера = правка этого
+# файла = новый релиз. Замок формата — scripts/__tests__/screenshot-contract.test.ts.
+#
+set -euo pipefail
+
+# Инвариант локали (BKP-F6, docs/map/security.md): диапазоны в bash-регексах
+# сравниваются по КОЛЛАЦИИ, а не по кодам символов, и под en_US.UTF-8
+# `[a-z0-9]` начинает принимать заглавные. Здесь от этого зависит разбор
+# /etc/os-release и сверка sha256.
+export LC_ALL=C
+
+# ─── Контракт с панелью (packages/shared/src/constants/screenshot.ts) ────────
+# Эти три строки обязаны совпадать с TypeScript-константами ДОСЛОВНО. Разъедутся
+# — панель будет молча не снимать при исправно установленном браузере, и ни
+# один тест этого не заметит, потому что каждая сторона права по-своему.
+# Замок: scripts/__tests__/screenshot-contract.test.ts.
+# Пути написаны ЦЕЛИКОМ, а не собраны из кусков (`${DATA_DIR}/chrome/...`)
+# намеренно: замок сверяет ДОСЛОВНУЮ строку с TypeScript-константой, а
+# собранное значение он проверить не может — оно существует только в рантайме.
+DATA_DIR="/var/lib/frostdeploy"
+BROWSER_DIR="/var/lib/frostdeploy/chrome"
+VENDORED_BROWSER="/var/lib/frostdeploy/chrome/chrome-headless-shell"
+
+SCREENSHOT_USER="fd-screenshot"
+FD_USER="${FD_USER:-frostdeploy}"
+JOB_DIR="${DATA_DIR}/screenshots"
+IN_DIR="${JOB_DIR}/in"
+OUT_DIR="${JOB_DIR}/out"
+UNIT_NAME="fd-screenshot@.service"
+UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
+RUNNER="/usr/local/lib/frostdeploy/fd-screenshot-run"
+
+# ─── Сентинел отказа (I4, harden-host.sh секция 9) ────────────────────────────
+# Отказ от автоустановки обязан пережить СЛЕДУЮЩИЙ `frostdeploy update`, а
+# ничто другое этого не гарантирует: `sudo` вычищает окружение перед каждым
+# вызовом (FD_NO_SCREENSHOTS в шелле оператора не долетит до update),
+# `install.sh` не носит с собой флаг `--no-screenshots`, и harden-host.sh
+# запускается заново с нуля при каждом обновлении, ничего не помня о
+# прошлом запуске. Файл — единственная персистентная память об этом решении;
+# `harden-host.sh` читает его, а пишут его ДВЕ вещи: явный отказ
+# (`--no-screenshots`/`FD_NO_SCREENSHOTS` у самого harden-host.sh) и вот этот
+# `--remove` — снос браузера логично значит «и не ставь его обратно молча».
+SCREENSHOT_OPT_OUT_FILE="/etc/frostdeploy/no-screenshots"
+
+APPARMOR_PROFILE="/etc/apparmor.d/frostdeploy-chrome-headless-shell"
+APPARMOR_USERNS_SYSCTL="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+
+# ─── Пин браузера (Chrome for Testing, канал Stable) ─────────────────────────
+# Сумма снята с настоящего файла 2026-09-04 и сверена со вторым независимым
+# каналом: GCS отдаёт md5 в заголовке `x-goog-hash`, он сошёлся с локально
+# посчитанным. Google контрольных сумм не публикует вовсе — это единственный
+# способ их получить, и поэтому пин обновляется только руками.
+CHROME_VERSION="152.0.7977.82"
+CHROME_SHA256="0ca12ea26b502a83e32db334a17883c315348845efc071d908de7a6d94a97eff"
+CHROME_ZIP_ROOT="chrome-headless-shell-linux64"
+CHROME_URL="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/${CHROME_ZIP_ROOT}.zip"
+
+# Библиотеки, без которых бинарник не стартует. Список не переписан из
+# deb.deps (тот описывает ПОЛНЫЙ Chrome и тянет лишнее — libgtk-3-0, libcups2,
+# wget, xdg-utils), а снят с самого файла: DT_NEEDED из ELF-заголовка
+# chrome-headless-shell 152. Ставим ровно то, что бинарник действительно
+# линкует, плюс шрифты и корневые сертификаты — без шрифтов страница
+# отрисуется квадратами, без сертификатов не откроется ни один https.
+CHROME_RUNTIME_PKGS=(
+  ca-certificates
+  fonts-liberation
+  libasound2
+  libatk-bridge2.0-0
+  libatk1.0-0
+  libatspi2.0-0
+  libdbus-1-3
+  libexpat1
+  libgbm1
+  libglib2.0-0
+  libnspr4
+  libnss3
+  libx11-6
+  libxcb1
+  libxcomposite1
+  libxdamage1
+  libxext6
+  libxfixes3
+  libxkbcommon0
+  libxrandr2
+)
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+log_ok()   { echo -e " ${GREEN}✅${NC} $1"; }
+log_warn() { echo -e " ${YELLOW}⚠️${NC}  $1"; }
+log_info() { echo -e " ${CYAN}ℹ${NC}  $1"; }
+die()      { echo -e " ${RED}❌${NC} fd-screenshot-setup: $1" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+fd-screenshot-setup — браузер для превью сайтов (опционально)
+
+  sudo fd-screenshot-setup --install    поставить браузер, завести fd-screenshot,
+                                        включить юнит съёмки
+  sudo fd-screenshot-setup --remove     снести браузер, юзера и каталоги заданий
+  sudo fd-screenshot-setup --status     что стоит прямо сейчас (JSON)
+
+Браузер НЕ входит в релизный тарбол: это +280 МБ к каждому обновлению ради
+необязательной картинки, и качается он этой командой отдельно от релиза.
+
+С 06.09.2026 harden-host.sh САМ зовёт --install на хосте панели — из своего
+самого конца (секция 9, после verification gate), на каждой установке и на
+каждом `frostdeploy update` (best-effort, только при памяти от 1.5 ГиБ и
+только если браузера и юзера ещё нет). Отказ — --no-screenshots /
+FD_NO_SCREENSHOTS=1 у harden-host.sh, или прямой sudo fd-screenshot-setup
+--remove; оба пишут файл /etc/frostdeploy/no-screenshots, который переживает
+следующий update, — снимается он следующим --install. Ручной запуск остаётся
+рабочим путём для восстановления после сбоя и для --remove.
+EOF
+}
+
+# ─── /etc/os-release: спрашиваем, а не угадываем ─────────────────────────────
+# Файл НЕ сорсим: он сорсибельный по спецификации, но `source` от root'а — это
+# исполнение произвольного кода из файла, который мы читаем ради двух строк.
+# Значение может быть в кавычках ("22.04") и без.
+#
+# Путь переопределяем ТОЛЬКО ради тестов (конвенция FD_*_SANDBOX): подсунуть
+# поддельный os-release и прогнать обе ветки — debian и ubuntu — по
+# отдельности, а не рассуждать о них. Привилегий переменная не даёт: вызывающий
+# этого скрипта уже root, и подменить ему /etc/os-release он может и без неё.
+OS_RELEASE="${FD_OS_RELEASE:-/etc/os-release}"
+os_field() {
+  local key="$1" line
+  [[ -r "${OS_RELEASE}" ]] || return 1
+  line="$(grep -m1 "^${key}=" "${OS_RELEASE}" 2>/dev/null || true)"
+  [[ -n "${line}" ]] || return 1
+  line="${line#*=}"
+  line="${line%\"}"
+  line="${line#\"}"
+  printf '%s\n' "${line}"
+}
+
+# version_ge <есть> <нужно> — сравнение вида 22.04 / 12 / 24.10 по компонентам.
+# `sort -V` не годится: он есть не везде в одинаковом виде, а компонентов тут
+# максимум два.
+version_ge() {
+  local have="$1" want="$2"
+  local have_major="${have%%.*}" want_major="${want%%.*}"
+  local have_minor="${have#*.}" want_minor="${want#*.}"
+  [[ "${have_minor}" == "${have}" ]] && have_minor=0
+  [[ "${want_minor}" == "${want}" ]] && want_minor=0
+  # Нецифровой мусор (rolling, "n/a") считаем нулём — отказ громче, чем
+  # арифметическая ошибка.
+  [[ "${have_major}" =~ ^[[:digit:]]+$ ]] || have_major=0
+  [[ "${have_minor}" =~ ^[[:digit:]]+$ ]] || have_minor=0
+  (( 10#${have_major} > 10#${want_major} )) && return 0
+  (( 10#${have_major} < 10#${want_major} )) && return 1
+  (( 10#${have_minor} >= 10#${want_minor} ))
+}
+
+# Печатает `debian` или `ubuntu`, либо падает с внятным отказом. README требует
+# Debian 12+ / Ubuntu 22.04+; на всём остальном мы честно не знаем, что за
+# пакет называется chromium и что за snap за ним стоит.
+detect_distro() {
+  local id version_id
+  id="$(os_field ID || true)"
+  version_id="$(os_field VERSION_ID || true)"
+  [[ -n "${id}" ]] || die "не читается /etc/os-release — на этом хосте определить дистрибутив нечем"
+  case "${id}" in
+    debian)
+      version_ge "${version_id:-0}" 12 \
+        || die "Debian ${version_id:-?}: нужен 12 (bookworm) или новее — как и для самой панели (README)"
+      printf 'debian\n'
+      ;;
+    ubuntu)
+      version_ge "${version_id:-0}" 22.04 \
+        || die "Ubuntu ${version_id:-?}: нужен 22.04 или новее — как и для самой панели (README)"
+      printf 'ubuntu\n'
+      ;;
+    *)
+      die "дистрибутив '${id}' не поддерживается (нужен Debian 12+ или Ubuntu 22.04+). \
+Поставь Chromium сам и укажи путь панели переменной FD_CHROME_PATH."
+      ;;
+  esac
+}
+
+apt_get() {
+  # DPkg::Lock::Timeout=60: этот скрипт может отработать в ЛЮБОЙ момент
+  # `frostdeploy update` (с 06.09.2026 — из harden-host.sh, best-effort), а
+  # unattended-upgrades на том же хосте держит блокировку dpkg по своему
+  # расписанию. Без таймаута столкновение — мгновенный отказ с невнятной
+  # ошибкой вместо секундного ожидания чужого apt.
+  #
+  # Остальное — про то, чтобы apt НИКОГДА не ждал человека. Продакшн
+  # 203.31.40.195 завис на `frostdeploy update` 06.09.2026 ровно здесь:
+  # владелец запускал обновление из своего терминала, apt дошёл до хуков
+  # `DPkg::Pre-Install-Pkgs` (apt-listchanges → dpkg-preconfigure) и замер
+  # НАВСЕГДА, не распаковав ни одного пакета (в `/var/log/dpkg.log` за это
+  # время нет ни строки, в `history.log` у записи нет `End-Date`). Та же
+  # команда на том же хосте БЕЗ терминала прошла за 24 секунды — значит
+  # блокировал интерактивный запрос, доступный только при живом tty.
+  #
+  # `DEBIAN_FRONTEND` тут не хватало: он правит только debconf, а
+  # apt-listchanges слушает СВОЙ `APT_LISTCHANGES_FRONTEND` (и на наших
+  # хостах он `frontend=pager` — пакет ставит harden-host, секция 1, а
+  # дефолт Debian ведёт вывод в `less`, который ждёт `q`). `needrestart`
+  # (Ubuntu) спрашивает про перезапуск служб своим окном. Конфликт conffile
+  # спрашивает уже сам dpkg.
+  #
+  # `</dev/null` — главный замок и последняя линия: с отсоединённым stdin
+  # ЛЮБОЙ читатель получает EOF вместо вечного ожидания, включая тот
+  # запрос, который мы не предусмотрели.
+  DEBIAN_FRONTEND=noninteractive \
+    APT_LISTCHANGES_FRONTEND=none \
+    NEEDRESTART_MODE=a \
+    NEEDRESTART_SUSPEND=1 \
+    apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=60 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "$@" </dev/null
+}
+
+# ─── Переезд t64 (Ubuntu 24.04) ──────────────────────────────────────────────
+# В 24.04 пакеты с 64-битным time_t переименованы: libasound2 → libasound2t64,
+# libatk1.0-0 → libatk1.0-0t64 и так далее. Хардкодить оба списка — значит
+# завести третий, когда переименуют что-нибудь ещё. Спрашиваем apt: есть ли
+# кандидат под таким именем; нет — пробуем `<имя>t64`; нет и его — пропускаем
+# молча (лишняя библиотека, которую бинарник на этом хосте не потребует,
+# ронять установку не должна).
+resolve_pkg() {
+  local name="$1"
+  if apt-cache policy "${name}" 2>/dev/null | grep -q '^  Candidate: [^(]'; then
+    printf '%s\n' "${name}"
+    return 0
+  fi
+  if apt-cache policy "${name}t64" 2>/dev/null | grep -q '^  Candidate: [^(]'; then
+    printf '%s\n' "${name}t64"
+    return 0
+  fi
+  return 1
+}
+
+ensure_tool() {
+  local tool="$1" pkg="$2"
+  command -v "${tool}" >/dev/null 2>&1 && return 0
+  log_info "ставлю ${pkg} (нужен ${tool})"
+  apt_get install -y --no-install-recommends "${pkg}" >/dev/null \
+    || die "не удалось поставить ${pkg}"
+}
+
+# ─── Песочница Chrome. Не выключаем — проверяем ──────────────────────────────
+#
+# `--no-sandbox` — это отказ от защиты ровно там, где она нужна больше всего:
+# внутри процесса исполняется ЧУЖОЙ JavaScript, а хост — тот самый, где лежат
+# SSH-ключи ко всем клиентским серверам. Поэтому здесь только проверка и
+# внятный диагноз, и НИКОГДА обход флагом.
+#
+# Песочница headless-shell'а строится на unprivileged user namespaces
+# (setuid-хелпера chrome_sandbox в этой сборке нет вовсе — проверено по
+# содержимому архива). Заблокировать их могут три независимых механизма:
+#   * user.max_user_namespaces = 0 — общий предел ядра;
+#   * kernel.unprivileged_userns_clone = 0 — исторический патч Debian;
+#   * kernel.apparmor_restrict_unprivileged_userns = 1 — Ubuntu 24.04+: userns
+#     разрешены только процессам с AppArmor-профилем, где стоит `userns,`.
+#     Chromium из .deb такой профиль везёт с собой, наш скачанный бинарник —
+#     нет, и без профиля он падает на «Failed to move to new namespace».
+# Возвращает 0, если песочница поедет; иначе печатает, что именно мешает.
+check_userns() {
+  local ok=0
+  local max_ns clone_ok aa
+  if [[ -r /proc/sys/user/max_user_namespaces ]]; then
+    max_ns="$(cat /proc/sys/user/max_user_namespaces)"
+    if [[ "${max_ns}" == "0" ]]; then
+      log_warn "user.max_user_namespaces = 0 — ядро запрещает user namespaces всем"
+      log_warn "  лечится: sysctl -w user.max_user_namespaces=15000 (и строка в /etc/sysctl.d/)"
+      ok=1
+    fi
+  fi
+  if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]]; then
+    clone_ok="$(cat /proc/sys/kernel/unprivileged_userns_clone)"
+    if [[ "${clone_ok}" == "0" ]]; then
+      log_warn "kernel.unprivileged_userns_clone = 0 — непривилегированным userns запрещены"
+      log_warn "  лечится: sysctl -w kernel.unprivileged_userns_clone=1"
+      ok=1
+    fi
+  fi
+  if [[ -r "${APPARMOR_USERNS_SYSCTL}" ]]; then
+    aa="$(cat "${APPARMOR_USERNS_SYSCTL}")"
+    if [[ "${aa}" == "1" ]] && [[ ! -f "${APPARMOR_PROFILE}" ]]; then
+      log_warn "AppArmor ограничивает userns (Ubuntu 24.04+), а профиля для браузера нет"
+      ok=1
+    fi
+  fi
+  return "${ok}"
+}
+
+# Профиль AppArmor нужен ровно в одном случае: Ubuntu 24.04+ со включённым
+# apparmor_restrict_unprivileged_userns и НАШИМ скачанным бинарником (у
+# системного chromium профиль свой, из пакета).
+#
+# ВНИМАНИЕ: heredoc ниже ЗАКАВЫЧЕН (<<'EOF'), и это не стилистика. В теле есть
+# `<abi/4.0>` и `<tunables/global>` — в НЕзакавыченном heredoc угловая скобка
+# это перенаправление, а не текст (ровно так сгорел QA F-24 в sudoers-блоке
+# harden-host.sh). Цена закавычивания — путь к бинарнику приходится написать
+# дословно; чтобы он не разъехался с переменной, сразу после записи стоит
+# проверка grep.
+install_apparmor_profile() {
+  command -v apparmor_parser >/dev/null 2>&1 || {
+    log_warn "apparmor_parser не найден — профиль не поставлен"
+    return 1
+  }
+  cat > "${APPARMOR_PROFILE}" <<'EOF'
+# Managed by fd-screenshot-setup. Единственная задача профиля — вернуть
+# скачанному chrome-headless-shell право создавать user namespaces, которое
+# Ubuntu 24.04+ отбирает у всех неспрофилированных бинарников
+# (kernel.apparmor_restrict_unprivileged_userns=1). Без этого права Chrome не
+# может построить СВОЮ песочницу и падает — а обходить это `--no-sandbox`
+# запрещено: внутри исполняется чужой JavaScript.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile frostdeploy-chrome-headless-shell /var/lib/frostdeploy/chrome/chrome-headless-shell flags=(unconfined) {
+  userns,
+  include if exists <local/frostdeploy-chrome-headless-shell>
+}
+EOF
+  chmod 0644 "${APPARMOR_PROFILE}"
+  # Замок на закавыченный heredoc: путь выше написан руками, и опечатка в нём
+  # дала бы профиль, который парсится, ставится и не относится ни к чему.
+  grep -qF -- "${VENDORED_BROWSER}" "${APPARMOR_PROFILE}" \
+    || die "профиль AppArmor не содержит ${VENDORED_BROWSER} — правь ${APPARMOR_PROFILE} и этот скрипт вместе"
+  if apparmor_parser -r -W "${APPARMOR_PROFILE}" 2>/dev/null; then
+    log_ok "AppArmor: профиль ${APPARMOR_PROFILE} загружен (userns разрешены браузеру)"
+    return 0
+  fi
+  rm -f "${APPARMOR_PROFILE}"
+  log_warn "apparmor_parser отверг профиль — он снят, чтобы не оставлять мусор"
+  return 1
+}
+
+# ─── Скачивание с проверкой SHA (модель build/fetch-vendor.sh) ───────────────
+# По целевому пути НЕ ДОЛЖНО остаться НИЧЕГО, если сумма не сошлась: испорченная
+# или подменённая закачка обязана выглядеть как провал, а не как успешный кэш,
+# который следующий запуск примет за готовый браузер.
+WORKDIR=""
+# EXIT, а не RETURN: половина путей ниже уходит через die(), то есть через
+# `exit`, и RETURN-ловушка на них не сработала бы — 114 МБ мусора в /tmp
+# оставались бы ровно там, где что-то пошло не так.
+cleanup_workdir() { [[ -n "${WORKDIR}" ]] && rm -rf "${WORKDIR}"; return 0; }
+trap cleanup_workdir EXIT
+
+# Сигнал обязан доехать до ДЕТЕЙ, а не только до этого скрипта. Нас зовут из
+# `timeout 900` (harden-host.sh, секция 9): `timeout` шлёт TERM ровно своему
+# ребёнку — то есть этому bash, — а запущенный им `apt-get` про сигнал не
+# узнаёт, переживает нас и уносит с собой блокировку dpkg. Тогда следующий
+# `frostdeploy update` упрётся уже в чужой lock, и причина будет выглядеть
+# совсем иначе, чем настоящая. `pkill -P $$` бьёт по прямым детям (apt-get,
+# curl), дальше выходим тем же кодом, что принято у оболочек: 143 для TERM,
+# 130 для INT (его различает harden-host, отделяя Ctrl-C оператора от
+# сетевой осечки).
+kill_children() { pkill -TERM -P $$ 2>/dev/null || true; }
+trap 'kill_children; exit 143' TERM
+trap 'kill_children; exit 130' INT
+
+download_browser() {
+  local zip unpacked actual
+  WORKDIR="$(mktemp -d /tmp/fd-screenshot.XXXXXX)"
+  chmod 700 "${WORKDIR}"
+  zip="${WORKDIR}/chrome-headless-shell.zip"
+
+  log_info "качаю chrome-headless-shell ${CHROME_VERSION} (114 МБ)"
+  # Границы времени — это НЕ стиль, а инцидент, которого не было, но легко
+  # мог быть: без них дефолт curl'а — connect-timeout ~300 с, помноженный на
+  # `--retry 3` (4 попытки) — это ДО ~20 минут молчания на КАЖДОМ
+  # `frostdeploy update`, если storage.googleapis.com блэкхолится (не
+  # отвечает RST/ICMP, а просто не отвечает). Залипшая же передача (соединение
+  # установлено, но данные почти не идут) вообще ничем не ограничена без
+  # отдельного контроля скорости.
+  #   --connect-timeout 10   — на установление TCP+TLS больше 10с не бывает
+  #                            нужно, а блэкхол молчит именно на этом шаге;
+  #   --max-time 900         — общий бюджет 15 минут на весь запрос, включая
+  #                            повторы `--retry`: тот же потолок, что и у
+  #                            `timeout 900` вокруг всего `--install` в
+  #                            harden-host.sh (согласованное число);
+  #   --speed-limit 10240
+  #   --speed-time 60        — если скорость падает НИЖЕ 10 КБ/с на 60с
+  #                            подряд, считаем передачу залипшей и рвём: без
+  #                            этой пары `--max-time` — единственная защита,
+  #                            и она либо слишком щедрая для честного отказа,
+  #                            либо слишком жёсткая для медленного, но живого
+  #                            канала.
+  curl -fsSL --connect-timeout 10 --max-time 900 \
+    --speed-limit 10240 --speed-time 60 --retry 3 \
+    -o "${zip}" "${CHROME_URL}" \
+    || die "не скачалось (сеть недоступна/слишком медленная/таймаут): ${CHROME_URL}"
+
+  actual="$(sha256sum "${zip}" | awk '{print $1}')"
+  if [[ "${actual}" != "${CHROME_SHA256}" ]]; then
+    die "SHA256 не сходится: ожидали ${CHROME_SHA256}, получили ${actual}. \
+Архив подменён или скачался битым — по пути ${VENDORED_BROWSER} не оставлено ничего."
+  fi
+  log_ok "SHA256 сошлась (${actual})"
+
+  unzip -q -o "${zip}" -d "${WORKDIR}/unpack" || die "не распаковалось"
+  unpacked="${WORKDIR}/unpack/${CHROME_ZIP_ROOT}"
+  [[ -x "${unpacked}/chrome-headless-shell" ]] \
+    || die "в архиве нет ${CHROME_ZIP_ROOT}/chrome-headless-shell — раскладка архива изменилась"
+
+  # Подмена каталога целиком, а не пофайловое обновление: полураспакованный
+  # браузер запускается и падает посреди съёмки, и разбираться в этом хуже,
+  # чем не иметь браузера вовсе.
+  rm -rf "${BROWSER_DIR}.new"
+  mkdir -p "$(dirname "${BROWSER_DIR}")"
+  mv "${unpacked}" "${BROWSER_DIR}.new"
+  chown -R root:root "${BROWSER_DIR}.new"
+  chmod -R go-w "${BROWSER_DIR}.new"
+  rm -rf "${BROWSER_DIR}"
+  mv "${BROWSER_DIR}.new" "${BROWSER_DIR}"
+  log_ok "${VENDORED_BROWSER} установлен (root:root, только чтение)"
+}
+
+ensure_user() {
+  if id "${SCREENSHOT_USER}" >/dev/null 2>&1; then
+    log_info "пользователь ${SCREENSHOT_USER} уже есть"
+    return 0
+  fi
+  # Те же флаги, что у fd-<project> и fd-backup: системная учётка без дома и
+  # без шелла. Всё, что нужно съёмщику, даёт юнит.
+  useradd --system --no-create-home --shell /usr/sbin/nologin "${SCREENSHOT_USER}" \
+    || die "не удалось завести ${SCREENSHOT_USER}"
+  log_ok "заведён системный пользователь ${SCREENSHOT_USER} (nologin, без дома)"
+}
+
+# ─── Каталоги обмена ─────────────────────────────────────────────────────────
+#
+# Панель и съёмщик — РАЗНЫЕ пользователи, и обмениваться им надо в обе стороны,
+# не открывая друг другу ничего лишнего. Отсюда два каталога с setgid:
+#
+#   in/  2750 frostdeploy:fd-screenshot — панель пишет задание, съёмщик читает.
+#        Группы-записи НЕТ: съёмщик не может ни подменить, ни удалить задание.
+#   out/ 2750 fd-screenshot:frostdeploy — съёмщик пишет кадр, панель читает.
+#        Группы-записи НЕТ: панель не может удалить кадр, поэтому за уборкой
+#        следит сам съёмщик (fd-screenshot-run).
+#
+# setgid обязателен обоим: без него файл получает ОСНОВНУЮ группу создателя, и
+# вторая сторона его не прочитает — при UMask=0027 у обоих юнитов файлы выходят
+# 0640, то есть читает ровно группа каталога и никто больше.
+# Съёмщик живёт только на хосте ПАНЕЛИ: превью снимает она, и байты кадра
+# кладёт в свою базу. Нет каталога данных панели — значит это управляемый
+# сервер или чужая машина, и городить здесь юзера с браузером незачем.
+# Проверяется ПЕРВЫМ делом, до apt и до 114 МБ закачки: отказ должен стоить
+# ноль, а не десять минут ожидания.
+#
+# ВТОРОЙ, независимый гейт того же решения — `--panel-host` у harden-host.sh
+# (гейт по ФЛАГУ, который может унаследоваться из окружения дочерним
+# процессом по ошибке — см. комментарий у PANEL_HOST в harden-host.sh). Эта
+# функция проверяет РЕАЛЬНОЕ состояние хоста, а не флаг, и именно она
+# останавливает автоустановку на управляемом сервере, если флаг всё же
+# просочился.
+require_panel_host() {
+  [[ -d "${DATA_DIR}" ]] \
+    || die "${DATA_DIR} не существует — это не хост панели. Съёмщик превью нужен только там, где стоит панель."
+  id "${FD_USER}" >/dev/null 2>&1 \
+    || die "нет пользователя ${FD_USER} — это не хост панели"
+}
+
+ensure_dirs() {
+  local fd_group
+  fd_group="$(id -gn "${FD_USER}")"
+
+  # `o+x` на /var/lib/frostdeploy — рабочий бит, а не мусор. Каталог 0750
+  # frostdeploy:frostdeploy, а браузер по контракту лежит ВНУТРИ него
+  # (SCREENSHOT_VENDORED_BROWSER). Без traverse съёмщик не дойдёт до бинарника,
+  # который сам же и исполняет. Именно traverse, а не чтение: листинг каталога
+  # и data.db (0640 frostdeploy:frostdeploy) остаются закрытыми. Тот же приём,
+  # которым Caddy доходит до docroot проекта (harden-host.sh, секция 8a-bis).
+  #
+  # Альтернатива «добавить fd-screenshot в группу frostdeploy» отвергнута: она
+  # открыла бы ему data.db со всеми SSH-ключами парка — то есть ровно то, от
+  # чего эта изоляция и существует.
+  chmod o+x "${DATA_DIR}"
+
+  install -d -m 0755 -o root -g root "${JOB_DIR}"
+  install -d -m 2750 -o "${FD_USER}" -g "${SCREENSHOT_USER}" "${IN_DIR}"
+  install -d -m 2750 -o "${SCREENSHOT_USER}" -g "${fd_group}" "${OUT_DIR}"
+  log_ok "${IN_DIR} / ${OUT_DIR} — обмен заданиями между панелью и съёмщиком"
+}
+
+cmd_install() {
+  local distro
+  require_panel_host
+  # Ручной (или автоматический через --no-screenshots) отказ снимается явным
+  # --install: набрать эту команду — и есть акт "передумал, ставь". Не снять
+  # сентинел значило бы, что руками поставленный браузер тут же попадёт под
+  # skip:opted-out на следующем `frostdeploy update` — тихая пружина назад.
+  if [[ -f "${SCREENSHOT_OPT_OUT_FILE}" ]]; then
+    rm -f "${SCREENSHOT_OPT_OUT_FILE}"
+    log_info "снят отказ ${SCREENSHOT_OPT_OUT_FILE} — автоустановка на будущих обновлениях снова разрешена"
+  fi
+  distro="$(detect_distro)"
+  log_info "дистрибутив: ${distro} $(os_field VERSION_ID || echo '?')"
+
+  apt_get update >/dev/null 2>&1 || log_warn "apt-get update не прошёл — ставлю тем, что в кэше"
+
+  case "${distro}" in
+    debian)
+      # Настоящий .deb из main. Приносит свой AppArmor-профиль и свои
+      # зависимости — руками тут делать нечего.
+      log_info "ставлю chromium из репозитория Debian"
+      apt_get install -y --no-install-recommends chromium \
+        || die "apt-get install chromium не прошёл"
+      log_ok "chromium установлен (/usr/bin/chromium)"
+      ;;
+    ubuntu)
+      # `chromium`/`chromium-browser` в Ubuntu — переходные обёртки над snap.
+      # См. шапку файла: почему это неприемлемо на headless-VDS.
+      log_info "Ubuntu: пакет chromium — обёртка над snap, качаю chrome-headless-shell"
+      ensure_tool curl curl
+      ensure_tool unzip unzip
+      ensure_tool sha256sum coreutils
+      local pkgs=() p resolved
+      for p in "${CHROME_RUNTIME_PKGS[@]}"; do
+        if resolved="$(resolve_pkg "${p}")"; then
+          pkgs+=("${resolved}")
+        else
+          log_warn "пакет ${p} (и ${p}t64) не найден в apt — пропущен"
+        fi
+      done
+      if [[ ${#pkgs[@]} -gt 0 ]]; then
+        log_info "ставлю библиотеки времени выполнения (${#pkgs[@]} шт.)"
+        apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null \
+          || die "не удалось поставить библиотеки для браузера"
+      fi
+      download_browser
+      ;;
+  esac
+
+  ensure_user
+  ensure_dirs
+
+  # Профиль AppArmor нужен только скачанному бинарнику и только там, где
+  # Ubuntu отобрала userns. У системного chromium профиль свой.
+  if [[ "${distro}" == "ubuntu" ]] && [[ -r "${APPARMOR_USERNS_SYSCTL}" ]] \
+     && [[ "$(cat "${APPARMOR_USERNS_SYSCTL}")" == "1" ]]; then
+    install_apparmor_profile || true
+  fi
+
+  [[ -f "${UNIT_PATH}" ]] \
+    || log_warn "${UNIT_PATH} не установлен — его кладёт harden-host.sh; запусти обновление панели"
+  [[ -x "${RUNNER}" ]] \
+    || log_warn "${RUNNER} не установлен — его кладёт harden-host.sh; запусти обновление панели"
+  systemctl daemon-reload 2>/dev/null || true
+
+  echo ""
+  if check_userns; then
+    log_ok "user namespaces доступны — песочница Chrome будет работать"
+  else
+    log_warn "ПЕСОЧНИЦА CHROME НЕ ЗАРАБОТАЕТ на этом хосте (см. строки выше)."
+    log_warn "  Съёмка будет падать, и это правильно: браузер исполняет ЧУЖОЙ JavaScript"
+    log_warn "  на хосте, где лежат SSH-ключи ко всем твоим серверам. Обходить это"
+    log_warn "  флагом --no-sandbox мы не будем — сначала почини userns."
+  fi
+  echo ""
+  log_ok "готово. Панель найдёт браузер сама — превью появятся на следующей съёмке."
+}
+
+cmd_remove() {
+  systemctl stop 'fd-screenshot@*' 2>/dev/null || true
+  rm -rf "${BROWSER_DIR}" "${BROWSER_DIR}.new"
+  rm -rf "${JOB_DIR}"
+  rm -f "${APPARMOR_PROFILE}"
+  if id "${SCREENSHOT_USER}" >/dev/null 2>&1; then
+    userdel "${SCREENSHOT_USER}" 2>/dev/null || true
+  fi
+  # userdel снимает одноимённую группу только когда в ней не осталось членов;
+  # осиротевшая группа роняет следующую установку (тот же урок, что PLT-F14).
+  if getent group "${SCREENSHOT_USER}" >/dev/null 2>&1; then
+    groupdel "${SCREENSHOT_USER}" 2>/dev/null || true
+  fi
+  log_ok "браузер, каталоги заданий и пользователь ${SCREENSHOT_USER} удалены"
+  log_info "системный chromium (если он ставился из apt) НЕ трогаем: его мог поставить не ты"
+
+  # Сентинел — иначе ближайший `frostdeploy update` молча ставит браузер
+  # обратно: снос читается как «не хочу это здесь», не как «поставь заново
+  # при случае». /etc/frostdeploy обычно уже есть (заводит harden-host.sh
+  # секция 8b), но mkdir здесь — на случай ручного --remove ДО первого
+  # прогона харднинга.
+  mkdir -p /etc/frostdeploy 2>/dev/null || true
+  # N6: "отказ записан" печаталось безусловно ДАЖЕ после log_warn о неудачной
+  # записи — то есть врало об успехе прямо под строкой, где сказано о провале.
+  if : > "${SCREENSHOT_OPT_OUT_FILE}" 2>/dev/null; then
+    log_info "отказ записан в ${SCREENSHOT_OPT_OUT_FILE} — снимается следующим sudo fd-screenshot-setup --install"
+  else
+    log_warn "не удалось записать ${SCREENSHOT_OPT_OUT_FILE} — ближайший frostdeploy update может поставить браузер снова"
+  fi
+}
+
+# --status печатает JSON: это ответ машине (панели, тесту, runbook'у), а не
+# человеку. Единственная команда, которой не нужен root.
+cmd_status() {
+  local browser="" user="no" userns="no" unit="no"
+  if [[ -n "${FD_CHROME_PATH:-}" && -x "${FD_CHROME_PATH}" ]]; then
+    browser="${FD_CHROME_PATH}"
+  else
+    local c
+    for c in "${VENDORED_BROWSER}" /usr/bin/chromium /usr/bin/chromium-browser \
+             /usr/bin/google-chrome /usr/bin/google-chrome-stable; do
+      if [[ -x "${c}" ]]; then browser="${c}"; break; fi
+    done
+  fi
+  id "${SCREENSHOT_USER}" >/dev/null 2>&1 && user="yes"
+  [[ -f "${UNIT_PATH}" ]] && unit="yes"
+  check_userns >/dev/null 2>&1 && userns="yes"
+  printf '{"browser":"%s","user":"%s","unit":"%s","userns":"%s"}\n' \
+    "${browser}" "${user}" "${unit}" "${userns}"
+}
+
+# ─── Тест-хук ────────────────────────────────────────────────────────────────
+# `FD_SCREENSHOT_LIB=1 source scripts/fd-screenshot-setup` определяет функции и
+# выходит ДО диспетчера, не выполняя НИЧЕГО. Так тесты гоняют настоящие
+# `detect_distro`/`version_ge`/`resolve_pkg` против поддельного окружения, а не
+# их копии — копия проверки проверяет копию, а не то, что поедет на чужой
+# сервер.
+if [[ -n "${FD_SCREENSHOT_LIB:-}" ]]; then
+  # shellcheck disable=SC2317 # `exit` кажется недостижимым, но `return` вне
+  # sourced-контекста — ошибка, а не выход: без второй половины запуск скрипта
+  # с этой переменной в окружении просто поехал бы дальше в диспетчер.
+  return 0 2>/dev/null || exit 0
+fi
+
+case "${1:---help}" in
+  --install)
+    [[ ${EUID} -eq 0 ]] || die "запускать под root: sudo fd-screenshot-setup --install"
+    [[ $# -eq 1 ]] || die "usage: fd-screenshot-setup --install"
+    cmd_install
+    ;;
+  --remove)
+    [[ ${EUID} -eq 0 ]] || die "запускать под root: sudo fd-screenshot-setup --remove"
+    [[ $# -eq 1 ]] || die "usage: fd-screenshot-setup --remove"
+    cmd_remove
+    ;;
+  --status)
+    [[ $# -eq 1 ]] || die "usage: fd-screenshot-setup --status"
+    cmd_status
+    ;;
+  -h | --help)
+    usage
+    ;;
+  *)
+    echo "fd-screenshot-setup: неизвестный аргумент '$1'" >&2
+    usage
+    exit 1
+    ;;
+esac

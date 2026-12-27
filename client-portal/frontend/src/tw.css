@@ -1,0 +1,43 @@
+@import 'tailwindcss';
+@import '@fd/uikit/styles/tokens.css';
+@source "../node_modules/@fd/uikit/src";
+
+/*
+ * UI-редизайн, поставка 3 таск 4 (свип): последний остаток бывшего
+ * styles.css (43 строки — TinaCMS-эры body reset) переехал сюда, а сам файл
+ * удалён. Все 12 .tsx-экранов портала переведены на Tailwind + @fd/uikit
+ * (таски 2–3); каждый явно кроет вьюпорт `min-h-screen bg-background`
+ * (App.tsx/LoginPage.tsx/ChangePasswordPage.tsx/CatalogLayout.tsx/
+ * Editor.tsx/CategoriesTab.tsx), так что `<body>` под ними виден лишь узкой
+ * каймой (overscroll, момент до гидратации) — но именно поэтому она должна
+ * жить на токенах темы (`--color-*` из tokens.css), а не на старых
+ * `--fd-ink`/`--fd-bg` hex-константах: старый вариант не реагировал на
+ * тёмную тему.
+ *
+ * box-sizing/margin/button-cursor здесь дублируют инлайновый `<style>` в
+ * index.html (более старая правка, вне рамок этой поставки) — не убираем
+ * дублирование, чтобы не завязывать `tw.css` на существование конкретных
+ * строк в index.html.
+ */
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    /* I7 (финальное ревью поставки 3): `font-family` здесь эмитился ПОСЛЕ
+       `tokens.css`'s `body { @apply … font-sans }` и побеждал — портал не
+       использовал IBM Plex, хотя тарбол его тащит. Шрифт задаёт токен
+       `--font-sans` (tokens.css), здесь только то, что реально специфично
+       для body портала. */
+    color: var(--color-foreground);
+    background: var(--color-background);
+    font-size: 14px;
+  }
+
+  button {
+    cursor: pointer;
+    font: inherit;
+  }
+}

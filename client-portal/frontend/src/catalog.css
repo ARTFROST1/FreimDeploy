@@ -1,0 +1,151 @@
+/*
+ * Каталог-UX A4 (медиа-полосы, MediaLanes.tsx) — сортировщик-паттерн +
+ * нативный HTML5 DnD + пачечная загрузка. UI-редизайн, поставка 3 таск 3:
+ * ВСЯ остальная вёрстка портала переехала на Tailwind + @fd/uikit прямо в
+ * JSX — эти несколько классов остались здесь НАМЕРЕННО.
+ *
+ * Причина: drag-математика (`onDragOver`'s `getBoundingClientRect`, insert-
+ * индекс по `clientX`/ширине плитки, `dataTransfer`) завязана на РАЗМЕРЫ и
+ * геометрию этих узлов (72×72 плитка, 3px планка-плейсхолдер той же высоты,
+ * позиционирование чек-оверлея и стилизуемого file-input поверх лейбла).
+ * Ни один .ts/.tsx в frontend/src не делает querySelector/closest по этим
+ * классам (grep проверен) — так что риск не в JS-селекторах, а в том, чтобы
+ * при переносе на утилити-классы случайно не сдвинуть на пиксель то, что
+ * drag-расчёт (не CSS) держит в голове как константу. Правило брифа: «лучше
+ * больше catalog.css, чем сломанный драг» — здесь именно эта зона.
+ *
+ * Значения — токен-переменные из @fd/uikit (packages/ui/src/styles/
+ * tokens.css), а не hex/`--fd-*`: обе темы (светлая/тёмная) работают без
+ * дополнительного кода. Класс `.fd-image-picker__input` — общий приём
+ * «прозрачный file-input поверх лейбла» (см. SchemaForm.tsx для
+ * одиночных image-полей), здесь его переиспользует ТОЛЬКО
+ * `.fd-media-lane__upload`; сам SchemaForm.tsx свою версию этого приёма
+ * (не в составе медиа-полос — обычные поля Editor/CategoriesTab) перевёл
+ * на инлайновые Tailwind-классы, так что здесь это единственный потребитель.
+ */
+
+.fd-media-lane {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-card);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.fd-media-lane--dragover {
+  border-color: var(--color-ring);
+  background: color-mix(in srgb, var(--color-ring) 12%, transparent);
+}
+
+.fd-media-lane__grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Планка-плейсхолдер позиции вставки DnD — та же высота, что у плитки
+ * (72px), встаёт в тот же flex-поток между плитками. */
+.fd-media-lane__placeholder {
+  width: 3px;
+  height: 72px;
+  /* Радиус 999 (правило редизайна «6/8/999»), не исходные 2px — на полоске
+   * 3px шириной визуально неотличимо от прежнего, чисто декоративное
+   * скругление, геометрии drag-математики не касается. */
+  border-radius: 999px;
+  background: var(--color-ring);
+  flex-shrink: 0;
+}
+
+/* Стилизуемый file-input поверх лейбла загрузки — тот же приём, что
+ * .fd-image-picker__btn (SchemaForm, одиночные image-поля): реальный
+ * `<input type=file>` растянут поверх лейбла с opacity:0, чтобы клик и
+ * drag-n-drop файлов из ОС попадали именно в него. */
+.fd-media-lane__upload {
+  position: relative;
+  overflow: hidden;
+}
+
+.fd-image-picker__input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* Плитка медиа-полосы: draggable, 72×72 — drag-математика MediaLanes.tsx
+ * (onDragOver: `e.currentTarget.getBoundingClientRect()`, курсор до/после
+ * середины плитки → индекс вставки) читает эти размеры В РАНТАЙМЕ через DOM,
+ * но экран должен визуально совпадать с тем, что уже проверено вживую. */
+.fd-media-tile {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-secondary);
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.fd-media-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.fd-media-tile--selected {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 1px;
+}
+
+/* Минорный долг финального ревью редизайна (2026-09-03): выделение плитки
+ * гасило кольцо фокуса. Плитка — настоящая <button> с tab-остановкой, и
+ * кольцо ей рисовал БРАУЗЕР (у .fd-media-tile своего `outline` нет). Любое
+ * авторское объявление `outline` бьёт UA-стиль независимо от специфичности,
+ * поэтому у ВЫДЕЛЕННОЙ плитки фокус переставал быть виден вовсе: пройти
+ * полосу с клавиатуры можно, а понять, на какой из выделенных плиток
+ * стоишь, — нет.
+ *
+ * Кольцо здесь своё, а не UA-шное, и цветом отличается от выделения
+ * (`--color-foreground` против `--color-ring`) — иначе на выделенной плитке
+ * фокус и выделение сливались бы в одну и ту же рамку. Специфичность
+ * (0,2,0) выше, чем у `.fd-media-tile--selected` (0,1,0), так что правило
+ * побеждает при любом порядке. `outline` геометрии не занимает — drag-
+ * математика (getBoundingClientRect) его не видит. */
+.fd-media-tile:focus-visible {
+  outline: 2px solid var(--color-foreground);
+  outline-offset: 2px;
+}
+
+.fd-media-tile__check {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  /* 20px, не исходные 18px — вмещает lucide-иконку 16px (правило редизайна
+   * «иконки 16/20») с аккуратным полем по краям вместо текстового «✓». */
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--color-ring);
+  color: var(--color-primary-foreground);
+}
+
+/* Пустая рамка вместо <img> без src — тот приезжает иконкой «битая
+ * картинка» и читается как ошибка загрузки (правило сортировщика). */
+.fd-media-tile__noimg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 1px dashed var(--color-border);
+  border-radius: 6px;
+}

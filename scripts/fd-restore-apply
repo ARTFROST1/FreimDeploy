@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+#
+# fd-restore-apply --from <dir> --project <slug> [--dry-run] — apply a staged
+# restore tree to one project's shared/ directory, with ownership.
+#
+# The fifth validating root helper (after fd-install-unit, fd-create-user,
+# fd-run-build, fd-backup-config). Installed by harden-host.sh to
+# /usr/local/lib/frostdeploy/fd-restore-apply and whitelisted in
+# /etc/sudoers.d/frostdeploy WITHOUT an argument specification — sudo's
+# fnmatch() over a joined argv cannot express "only paths under X", so every
+# constraint lives here, in code (audit C-3; same reasoning as the other four).
+#
+# ─── What it does ───────────────────────────────────────────────────────────
+#
+# The panel restores a restic snapshot into its own scratch, uploads the
+# resulting tree to ~<ssh-user>/.fd-restore/<uuid>/shared/... on this host
+# (rsync as the unprivileged ssh user), then invokes this helper via sudo to
+# copy it into <sites-root>/<slug>/shared/ with the project user's ownership.
+# Stage 7b, docs/superpowers/plans/2026-08-16-backups-stage7b-restore.md;
+# spec §13.1: restore goes staging → validate → apply, a direct
+# `restic restore --target /` never happens.
+#
+# ─── Hard rules, all enforced below ─────────────────────────────────────────
+#
+#   * --project must match ^[a-z0-9][a-z0-9-]*$ — it becomes both a path
+#     component and a user name (fd-<slug>);
+#   * --root <path> (optional) SELECTS which project root to use, it does not
+#     define one: the value must appear verbatim in /etc/frostdeploy/base-dirs,
+#     the same allowlist fd-create-user and fd-install-unit read. Without it
+#     the first line of that file wins, as before. It exists because the panel
+#     knows where a project actually lives (projects.base_dir) while the helper
+#     could only guess — and guessed the FIRST root only (BKP-F21);
+#   * --from must resolve (realpath) under the calling user's staging root
+#     ~<SUDO_USER>/.fd-restore/ — the one place the unprivileged panel
+#     connection can legitimately put bytes. Anything else is an attempt to
+#     use root's copy loop on somebody else's files;
+#   * the staged tree must have exactly one top-level entry: shared/;
+#   * the staged tree may contain only regular files and directories — one
+#     symlink anywhere is a full refusal BEFORE the first byte is written
+#     (a snapshot is attacker-influenced data: a site process could have
+#     planted a link, and copying it as root would follow it later);
+#   * every destination path must stay inside <root>/<slug>/shared/ after
+#     resolving symlinks in the LIVE tree (realpath on the destination
+#     parent): a link planted inside the live shared/ must not let the copy
+#     escape;
+#   * nothing is ever deleted; files are written to a temp name and mv'd into
+#     place, so a crash never leaves a half-written file where a live one was;
+#   * no secrets touch this helper; there is no stdin protocol.
+#
+# Output: ONE line of JSON on stdout —
+#   {"ok":true,"files":N,"bytes":N,"created":N,"overwritten":N}
+# or {"ok":false,"error":"..."} with exit 1. stderr carries the human message.
+#
+# ─── Второй, ЧИТАЮЩИЙ режим: --list-existing --project <slug> (§6.17) ────────
+#
+# Печатает относительные пути файлов, уже лежащих в <root>/<slug>/shared/, по
+# одному в строке, и завершает тем же `{"ok":true,"files":N}`. Ничего не пишет.
+# Нужен плану восстановления: панель считала «что уже есть» непривилегированным
+# `find`, который на хосте панели не входит внутрь каталогов проекта, и
+# невидимый файл попадал в «создано» — план обещал «перезаписано 0» там, где
+# восстановление перезаписывало живые данные.
+#
+set -euo pipefail
+
+# Диапазоны в bash-регексах зависят от коллации локали, а не от кодов
+# символов (BKP-F6: под en_US.UTF-8 в `[!-~]` не попадают буквы и цифры).
+# Здесь таких широких диапазонов нет, но этот хелпер валидирует ПУТИ и имена
+# от имени root — locale-независимость проверок должна быть свойством, а не
+# везением конкретного хоста.
+export LC_ALL=C
+
+# FD_RESTORE_SANDBOX: test-only override (same convention as
+# FD_BACKUP_CONFIG_DIR in fd-backup-config). When set the helper REFUSES to
+# run as root — so a real root invocation can never be redirected — and uses
+# $FD_RESTORE_SANDBOX/staging + $FD_RESTORE_SANDBOX/sites instead of the real
+# roots, skipping chown/user checks (fd-<slug> users do not exist on a dev
+# machine). sudo clears the environment, so it cannot arrive from the panel.
+SANDBOX=false
+[[ -n "${FD_RESTORE_SANDBOX:-}" ]] && SANDBOX=true
+
+die() {
+  echo "fd-restore-apply: $1" >&2
+  # JSON error goes to stdout so the caller's parser always has something.
+  printf '{"ok":false,"error":%s}\n' "$(json_str "$1")"
+  exit 1
+}
+
+# shellcheck disable=SC1003  # '\' — это ОДИН литеральный обратный слэш как
+# ветка case, а не попытка заэкранировать кавычку: экранируем его для JSON.
+json_str() {
+  local s="$1" out='"' i c
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "${c}" in
+      '"') out+='\"' ;;
+      '\') out+='\\' ;;
+      $'\n') out+='\n' ;;
+      $'\t') out+='\t' ;;
+      *) out+="${c}" ;;
+    esac
+  done
+  printf '%s"' "${out}"
+}
+
+if [[ "${SANDBOX}" == "true" ]]; then
+  [[ ${EUID} -ne 0 ]] || die "FD_RESTORE_SANDBOX is a test-only override and must not be used as root"
+else
+  [[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+fi
+
+# realpath -m is GNU-only; the BSD realpath on a developer's Mac (where the
+# tests run) has no missing-path mode. Resolve the longest existing prefix
+# with cd/pwd -P (which follows symlinks — the property the containment
+# checks below actually need) and re-append the missing tail verbatim.
+real_m() {
+  local p="$1" suffix="" resolved
+  while [[ ! -e "${p}" && "${p}" != "/" ]]; do
+    suffix="/$(basename "${p}")${suffix}"
+    p="$(dirname "${p}")"
+  done
+  resolved="$(cd "${p}" 2>/dev/null && pwd -P)" || resolved="${p}"
+  if [[ "${resolved}" == "/" ]]; then resolved=""; fi
+  printf '%s%s\n' "${resolved}" "${suffix}"
+}
+
+# ─── Arguments ──────────────────────────────────────────────────────────────
+
+FROM=""
+PROJECT=""
+ROOT_ARG=""
+DRY_RUN=false
+LIST_EXISTING=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --from)
+      [[ $# -ge 2 ]] || die "--from needs a value"
+      FROM="$2"
+      shift 2
+      ;;
+    --project)
+      [[ $# -ge 2 ]] || die "--project needs a value"
+      PROJECT="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --list-existing)
+      LIST_EXISTING=true
+      shift
+      ;;
+    --root)
+      [[ $# -ge 2 ]] || die "--root needs a value"
+      ROOT_ARG="$2"
+      shift 2
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+if [[ "${LIST_EXISTING}" == "true" ]]; then
+  # Режим ЧТЕНИЯ. Он не принимает --from и --dry-run вовсе: приняв их, он
+  # стал бы вторым входом в путь записи, и «read-only» держалось бы на порядке
+  # проверок ниже, а не на форме вызова.
+  [[ -z "${FROM}" ]] || die "--list-existing takes no --from"
+  [[ "${DRY_RUN}" != "true" ]] || die "--list-existing and --dry-run are separate modes"
+  [[ -n "${PROJECT}" ]] || die "usage: fd-restore-apply --list-existing --project <slug>"
+else
+  [[ -n "${FROM}" && -n "${PROJECT}" ]] \
+    || die "usage: fd-restore-apply --from <dir> --project <slug> [--dry-run]"
+fi
+
+[[ "${PROJECT}" =~ ^[a-z0-9][a-z0-9-]*$ ]] \
+  || die "refusing project slug '${PROJECT}' (expected [a-z0-9][a-z0-9-]*)"
+
+# ─── Префикс юзера/группы проекта: ОДИН производитель на файл (§3.48) ───────
+#
+# `fd-` — это правило `deriveUnixUser` (server/src/pipeline/unix-user.ts) и
+# `USER_RE` в fd-create-user, а не украшение: sudoers на клиентских серверах
+# разрешает `fd-systemctl` и ничего больше, поэтому иначе названный юзер
+# получает юниты, которые никому не позволено запускать (см. rename-frozen там
+# же). Здесь префикс раньше стоял литералом прямо в строке присваивания —
+# шестой независимый производитель одного и того же правила. Теперь он назван
+# один раз; замок — `scripts/__tests__/restore-apply-helper.test.ts`, блок
+# «префикс fd- выводится одним местом».
+#
+# Слаг уже сужен регэкспом выше до подмножества того, что выдаёт
+# `deriveUnixUser`, поэтому вывод здесь — конкатенация, а не вторая копия
+# нормализации: нормализовать нечего.
+USER_PREFIX="fd-"
+PROJECT_GROUP="${USER_PREFIX}${PROJECT}"
+
+# ─── Roots ──────────────────────────────────────────────────────────────────
+
+# /etc/frostdeploy/base-dirs parsing, copied from fd-create-user so the two
+# helpers cannot disagree about what a root line looks like: comments and
+# spaces stripped, only absolute paths count, first hit wins. harden-host.sh
+# writes that file WITH a comment header — a naive `head -n 1` here once
+# returned the header itself as the sites root and every restore died with
+# "project does not exist at #ManagedbyFrostDeploy…" (BKP-F21).
+base_dirs_list() {
+  local file="$1" line
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="${line// /}"
+    if [[ -n "${line}" && "${line}" == /* ]]; then
+      printf '%s\n' "${line%/}"
+    fi
+  done < "${file}"
+}
+
+first_base_dir() {
+  local first
+  first="$(base_dirs_list "$1" | head -n 1)"
+  [[ -n "${first}" ]] || return 1
+  printf '%s\n' "${first}"
+}
+
+# ─── --root: КАКОЙ из разрешённых корней, а не «любой путь» (§6.17) ──────────
+#
+# Про корни проектов правду знали ТРИ места и расходились: панель считала его
+# из своего `FD_BASE_DIR||/srv/frostdeploy` (её собственное окружение, а не
+# окружение цели), хелпер — из ПЕРВОЙ строки base-dirs (BKP-F21), а
+# `projects.base_dir` — то есть единственный источник, знающий, где проект
+# реально лежит, — не читал никто. На хосте с нестандартным корнем панель
+# строила `--include` не по тому пути, и восстановление кончалось
+# `nothing_matched`.
+#
+# Аргумент НЕ делает корень настраиваемым: он ВЫБИРАЕТ один из уже
+# разрешённых. Список — тот же base-dirs, который пишет harden-host.sh и
+# читают остальные хелперы; путь вне него — отказ. Иначе это был бы root-write
+# по произвольному пути, то есть ровно то, ради чего хелпер и написан.
+root_allowed() { # <path> <file>
+  local want="${1%/}" line
+  while IFS= read -r line; do
+    [[ "${line}" == "${want}" ]] && return 0
+  done < <(base_dirs_list "$2")
+  return 1
+}
+
+if [[ "${SANDBOX}" == "true" ]]; then
+  # Same relative layout as production (~<user>/.fd-restore), so the panel
+  # service's integration tests can treat the sandbox root as "the home dir".
+  STAGING_ROOT="${FD_RESTORE_SANDBOX}/.fd-restore"
+  SITES_ROOT="${FD_RESTORE_SANDBOX}/sites"
+  # Test hook: an optional base-dirs INSIDE the sandbox goes through the same
+  # parser as production, so the comment-skipping contract above is testable
+  # without root (restore-apply-helper.test.ts covers the BKP-F21 header).
+  if [[ -f "${FD_RESTORE_SANDBOX}/base-dirs" ]]; then
+    parsed_root="$(first_base_dir "${FD_RESTORE_SANDBOX}/base-dirs")" || parsed_root=""
+    if [[ -n "${parsed_root}" ]]; then SITES_ROOT="${parsed_root}"; fi
+    if [[ -n "${ROOT_ARG}" ]]; then
+      root_allowed "${ROOT_ARG}" "${FD_RESTORE_SANDBOX}/base-dirs" \
+        || die "refusing --root '${ROOT_ARG}': not listed in base-dirs"
+      SITES_ROOT="${ROOT_ARG%/}"
+    fi
+  elif [[ -n "${ROOT_ARG}" ]]; then
+    # Песочница без base-dirs изображает хост, где список не заведён: там
+    # разрешён ровно один корень — тот, что хелпер выбрал бы сам.
+    [[ "${ROOT_ARG%/}" == "${SITES_ROOT}" ]] \
+      || die "refusing --root '${ROOT_ARG}': not listed in base-dirs"
+  fi
+else
+  # The unprivileged connection that uploaded the staging is the sudo caller.
+  [[ -n "${SUDO_USER:-}" ]] || die "must be invoked via sudo (SUDO_USER is empty)"
+  caller_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+  [[ -n "${caller_home}" && -d "${caller_home}" ]] \
+    || die "cannot resolve home directory of ${SUDO_USER}"
+  STAGING_ROOT="${caller_home}/.fd-restore"
+  # First configured root from base-dirs (fd-create-user's own allowlist
+  # source), falling back to the platform default when the file is missing
+  # or holds no valid line. Multi-root installs: see ROADMAP §6.17 — today
+  # the restore target must live under the FIRST root.
+  SITES_ROOT="/srv/frostdeploy"
+  if [[ -f /etc/frostdeploy/base-dirs ]]; then
+    parsed_root="$(first_base_dir /etc/frostdeploy/base-dirs)" || parsed_root=""
+    if [[ -n "${parsed_root}" ]]; then SITES_ROOT="${parsed_root}"; fi
+    if [[ -n "${ROOT_ARG}" ]]; then
+      root_allowed "${ROOT_ARG}" /etc/frostdeploy/base-dirs \
+        || die "refusing --root '${ROOT_ARG}': not listed in /etc/frostdeploy/base-dirs"
+      SITES_ROOT="${ROOT_ARG%/}"
+    fi
+  elif [[ -n "${ROOT_ARG}" ]]; then
+    [[ "${ROOT_ARG%/}" == "${SITES_ROOT}" ]] \
+      || die "refusing --root '${ROOT_ARG}': /etc/frostdeploy/base-dirs is missing"
+  fi
+fi
+
+# ─── Режим чтения: --list-existing (§6.17) ──────────────────────────────────
+#
+# Зачем он вообще есть. План восстановления (dry-run) отвечает на один вопрос:
+# сколько ЖИВЫХ файлов будет перезаписано. Панель считала это сама — `find` от
+# имени НЕПРИВИЛЕГИРОВАННОГО ssh-пользователя, — и на хосте самой панели это не
+# работает: каталоги внутри дерева сайтов принадлежат проекту, и юзер панели в
+# них не входит. Невидимый файл попадал в «создано», то есть план обещал
+# «перезаписано 0» ровно там, где восстановление перезаписывало живые данные.
+# Наблюдалось вживую.
+#
+# Ходить root'ом за этим ответом законно ровно потому, что хелпер уже разрешён
+# в sudoers ЦЕЛИКОМ, без спецификации аргументов, — новый глагол не расширяет
+# привилегию ни на байт (то же соображение, что у глаголов fd-db).
+#
+# Что режим НЕ делает: ничего не пишет и не создаёт, не трогает staging и не
+# смотрит на --from (тот отвергнут при разборе аргументов). Единственный
+# побочный эффект — вывод имён файлов проекта тому, кто и так может запросить
+# их восстановление.
+#
+# Формат: относительные пути по одному в строке, затем ОДНА строка JSON
+# `{"ok":true,"files":N}` — тот же завершающий контракт, что у режима записи,
+# поэтому парсер вызывающего не раздваивается. Имена с переводом строки
+# пропускаются: в построчном протоколе они неотличимы от двух файлов, а
+# соврать про имя хуже, чем умолчать о нём (режим записи на таком имени
+# отказывает целиком — здесь отказывать нечему, план и так оценка).
+if [[ "${LIST_EXISTING}" == "true" ]]; then
+  PROJECT_DIR="${SITES_ROOT}/${PROJECT}"
+  [[ -d "${PROJECT_DIR}" ]] \
+    || die "project '${PROJECT}' does not exist at ${PROJECT_DIR} — deploy it first"
+  DEST_ROOT="${PROJECT_DIR}/shared"
+  [[ -d "${DEST_ROOT}" ]] || die "project '${PROJECT}' has no shared/ directory"
+
+  LISTED=0
+  while IFS= read -r f; do
+    [[ -n "${f}" ]] || continue
+    printf '%s\n' "${f#"${DEST_ROOT}"/}"
+    LISTED=$((LISTED + 1))
+  done < <(find "${DEST_ROOT}" -type f ! -name $'*\n*' 2>/dev/null)
+  printf '{"ok":true,"files":%d}\n' "${LISTED}"
+  exit 0
+fi
+
+# ─── --from containment ─────────────────────────────────────────────────────
+
+[[ -d "${FROM}" ]] || die "staging directory ${FROM} does not exist"
+FROM_REAL="$(real_m "${FROM}")"
+STAGING_REAL="$(real_m "${STAGING_ROOT}")"
+case "${FROM_REAL}/" in
+  "${STAGING_REAL}/"*) ;;
+  *) die "refusing --from outside the staging root ${STAGING_ROOT}" ;;
+esac
+
+# ─── Staged-tree shape ─────────────────────────────────────────────────────
+
+SRC="${FROM_REAL}/shared"
+[[ -d "${SRC}" ]] || die "staged tree has no shared/ top level"
+# Exactly one top-level entry keeps the contract narrow: the panel uploads
+# shared/ and nothing else; extra entries mean a bug or tampering.
+extra="$(find "${FROM_REAL}" -mindepth 1 -maxdepth 1 ! -name shared | head -n 1)"
+[[ -z "${extra}" ]] || die "staged tree contains unexpected entry: $(basename "${extra}")"
+
+# One pass over the whole tree BEFORE any write: refuse symlinks and anything
+# that is not a plain file or directory (sockets, fifos, devices).
+if find "${SRC}" \( -type l -o ! \( -type f -o -type d \) \) -print -quit | grep -q .; then
+  die "staged tree contains a symlink or special file — refusing entirely"
+fi
+# Filenames with a newline would break the per-line processing below.
+if find "${SRC}" -name $'*\n*' -print -quit | grep -q .; then
+  die "staged tree contains a filename with a newline — refusing"
+fi
+
+# ─── Destination ────────────────────────────────────────────────────────────
+
+PROJECT_DIR="${SITES_ROOT}/${PROJECT}"
+[[ -d "${PROJECT_DIR}" ]] \
+  || die "project '${PROJECT}' does not exist at ${PROJECT_DIR} — deploy it first"
+DEST_ROOT="${PROJECT_DIR}/shared"
+[[ -d "${DEST_ROOT}" ]] || die "project '${PROJECT}' has no shared/ directory"
+DEST_ROOT_REAL="$(real_m "${DEST_ROOT}")"
+
+# ─── Владение: как у ДЕПЛОЯ, не «всё проектному юзеру» (аудит 2026-08-17) ──
+#
+# Родная модель дерева (fd-create-user --grant + applyProjectOwnership):
+# владелец файлов — тот, кто их создаёт через executor (на хосте панели это
+# юзер панели, на удалённом — root), группа — fd-<slug>, режимы g+rwX по
+# shared/. Прежний `chown fd-slug:fd-slug` + 0640/0750 ломал её дважды:
+#   * восстановленный shared/env/*.env становился недоступен НА ЗАПИСЬ юзеру
+#     панели → следующий деплой проекта падал EACCES на шаге записи env — то
+#     есть restore тихо ломал deploy;
+#   * новые каталоги 0750 fd-slug закрывались от панели даже на вход — ровно
+#     механизм, который сломал подсчёт existing в dry-run на живом прогоне.
+# Владельца берём у самого DEST_ROOT — так restore воспроизводит того же
+# владельца, какого создал бы деплой на ЭТОМ хосте, локальном или удалённом.
+OWNER=""
+GROUP=""
+if [[ "${SANDBOX}" != "true" ]]; then
+  GROUP="${PROJECT_GROUP}"
+  id -u "${GROUP}" >/dev/null 2>&1 \
+    || die "project user ${GROUP} does not exist on this host — deploy the project first"
+  OWNER="$(stat -c '%U' "${DEST_ROOT}")"
+  [[ -n "${OWNER}" ]] || die "cannot resolve owner of ${DEST_ROOT}"
+fi
+
+# ─── Pass 1: ВСЕ проверки до ПЕРВОЙ записи ─────────────────────────────────
+#
+# Containment раньше проверялся внутри цикла записи, и дерево с симлинком в
+# середине применялось наполовину, прежде чем die() — живой shared/ оставался
+# смесью двух эпох без отката (аудит 2026-08-17). Обещание шапки «отказ до
+# первой записи» теперь честное: сначала весь план валидируется, потом пишем.
+
+FILES=0
+BYTES=0
+CREATED=0
+OVERWRITTEN=0
+
+# Freeze the caller-controlled source tree before validating it. Copying into
+# the root-private project directory preserves the public contract that the
+# staged input remains reusable (restore apply is idempotent). After root takes
+# ownership and removes group/world write bits, pathname components in the
+# private snapshot can no longer be swapped between validation and use.
+# Open writable file descriptors may still change attacker-supplied bytes,
+# but cannot turn a validated regular inode into a symlink or another inode.
+FROZEN_SRC=""
+cleanup_frozen() {
+  if [[ -n "${FROZEN_SRC}" ]]; then rm -rf -- "${FROZEN_SRC}"; fi
+}
+trap cleanup_frozen EXIT
+if [[ "${DRY_RUN}" != "true" ]]; then
+  FROZEN_PARENT="$(mktemp -d "${PROJECT_DIR}/.fd-restore-source.XXXXXX")" \
+    || die "cannot create secure source staging directory"
+  chmod 0700 "${FROZEN_PARENT}"
+  mkdir -m 0700 "${FROZEN_PARENT}/tree" \
+    || die "cannot create secure source snapshot"
+  cp -a -- "${FROM_REAL}/." "${FROZEN_PARENT}/tree/" \
+    || die "cannot freeze staged restore tree"
+  FROZEN_SRC="${FROZEN_PARENT}"
+  if [[ "${SANDBOX}" != "true" ]]; then
+    python3 - "${FROZEN_PARENT}/tree" <<'PY' \
+      || die "cannot take ownership of staged restore tree"
+import os, stat, sys
+flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+rootfd = os.open(sys.argv[1], flags)
+os.fchown(rootfd, 0, 0); os.fchmod(rootfd, 0o700)
+stack = [rootfd]
+while stack:
+    dfd = stack.pop()
+    try:
+        for entry in os.scandir(dfd):
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(entry.name, flags, dir_fd=dfd)
+                os.fchown(child, 0, 0); os.fchmod(child, st.st_mode & ~0o022)
+                stack.append(child)
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open(entry.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                try: os.fchown(fd, 0, 0); os.fchmod(fd, st.st_mode & ~0o022)
+                finally: os.close(fd)
+            else:
+                raise RuntimeError("staged tree contains a symlink or special file")
+    finally:
+        os.close(dfd)
+PY
+  fi
+  SRC="${FROZEN_PARENT}/tree/shared"
+fi
+
+while IFS= read -r src_file; do
+  rel="${src_file#"${SRC}"/}"
+  dest="${DEST_ROOT}/${rel}"
+  dest_parent="$(dirname "${dest}")"
+
+  # Containment against symlinks in the LIVE tree: resolve what the parent
+  # actually points at (realpath -m tolerates missing tails) and require it
+  # to still be inside the project's real shared/. A planted
+  # shared/data -> /elsewhere link resolves outside and is refused.
+  parent_real="$(real_m "${dest_parent}")"
+  case "${parent_real}/" in
+    "${DEST_ROOT_REAL}/"*) ;;
+    "${DEST_ROOT_REAL}/") ;;
+    *) die "destination ${rel} escapes ${DEST_ROOT} (symlinked path component?)" ;;
+  esac
+
+  # В снимке файл, на месте которого живой КАТАЛОГ: mv упал бы посреди
+  # записи, и не через die (голый set -e, без JSON-ответа). Отказ — здесь.
+  [[ -d "${dest}" && ! -L "${dest}" ]] \
+    && die "destination ${rel} is a directory on this host — refusing"
+
+  size="$(wc -c < "${src_file}" | tr -d ' ')"
+  FILES=$((FILES + 1))
+  BYTES=$((BYTES + size))
+  if [[ -e "${dest}" ]]; then
+    OVERWRITTEN=$((OVERWRITTEN + 1))
+  else
+    CREATED=$((CREATED + 1))
+  fi
+done < <(find "${SRC}" -type f)
+
+# ─── Pass 2: запись ────────────────────────────────────────────────────────
+# Половинчатое падение между cp и mv не должно оставлять *.fd-restore-tmp в
+# живом дереве — иначе мусор уедет в следующий же бэкап.
+APPLY_TMP_DIR=""
+# Temporary bytes must not live in shared/: the site account can write there
+# and could pre-plant (or race-replace) a predictable name with a symlink.
+# The project directory is on the same filesystem as shared/ but is not
+# writable by the project group. That gives us both an atomic final rename and
+# a root-private staging directory which the site process cannot replace.
+cleanup_tmp() {
+  if [[ -n "${APPLY_TMP_DIR}" ]]; then rm -rf -- "${APPLY_TMP_DIR}"; fi
+  cleanup_frozen
+}
+trap cleanup_tmp EXIT
+
+if [[ "${DRY_RUN}" != "true" ]]; then
+  # Production is Linux/coreutils. The sandbox also runs on macOS, where
+  # `stat -c` does not exist; it is test-only and explicitly refuses uid 0.
+  if [[ -z "${FD_RESTORE_SANDBOX:-}" ]]; then
+    project_mode="$(stat -c '%a' "${PROJECT_DIR}")" \
+      || die "cannot inspect permissions of ${PROJECT_DIR}"
+    project_perm=$((8#${project_mode}))
+    (( (project_perm & 0022) == 0 )) \
+      || die "project directory ${PROJECT_DIR} is group/world-writable; refusing unsafe restore staging"
+  fi
+  APPLY_TMP_DIR="$(mktemp -d "${PROJECT_DIR}/.fd-restore-apply.XXXXXX")" \
+    || die "cannot create secure restore staging directory"
+  chmod 0700 "${APPLY_TMP_DIR}"
+  tmp_index=0
+  while IFS= read -r src_file; do
+    rel="${src_file#"${SRC}"/}"
+    dest="${DEST_ROOT}/${rel}"
+    dest_parent="$(dirname "${dest}")"
+
+    # Resolve/create every live parent relative to an already-open shared/
+    # descriptor. O_NOFOLLOW on every component makes a concurrent symlink
+    # swap fail instead of redirecting a root operation out of the project.
+    python3 - "${DEST_ROOT}" "${rel}" "${OWNER}" "${GROUP}" <<'PY' \
+      || die "destination ${rel} changed during restore"
+import grp, os, pwd, sys
+root, rel, owner, group = sys.argv[1:]
+flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(root, flags)
+try:
+    for part in rel.split('/')[:-1]:
+        try:
+            nxt = os.open(part, flags, dir_fd=fd)
+        except FileNotFoundError:
+            os.mkdir(part, 0o770, dir_fd=fd)
+            # os.mkdir's mode is filtered by the helper's restrictive umask;
+            # restore the intended g+rwX invariant explicitly.
+            os.chmod(part, 0o770, dir_fd=fd, follow_symlinks=False)
+            if owner:
+                os.chown(part, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid,
+                         dir_fd=fd, follow_symlinks=False)
+            nxt = os.open(part, flags, dir_fd=fd)
+        os.close(fd); fd = nxt
+finally:
+    os.close(fd)
+PY
+    tmp_index=$((tmp_index + 1))
+    tmp="${APPLY_TMP_DIR}/${tmp_index}"
+    cp -- "${src_file}" "${tmp}"
+    # 0660 = устойчивое состояние родной модели (deploy пишет файл, затем
+    # applyProjectOwnership даёт группе rw). НЕ 0640: группа — это ПРОЦЕСС
+    # САЙТА, и восстановленная база, которую сайт не может открыть на
+    # запись, — это лежащий сайт сразу после «успешного» восстановления.
+    chmod 0660 "${tmp}"
+    if [[ -n "${OWNER}" ]]; then chown "${OWNER}:${GROUP}" "${tmp}"; fi
+    # Bind the final rename to the same no-follow directory walk. renameat(2)
+    # replaces a malicious final symlink itself and never follows it.
+    python3 - "${DEST_ROOT}" "${rel}" "${tmp}" <<'PY' \
+      || die "destination ${rel} changed during final replace"
+import os, sys
+root, rel, src = sys.argv[1:]
+parts = rel.split('/')
+flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(root, flags)
+try:
+    for part in parts[:-1]:
+        nxt = os.open(part, flags, dir_fd=fd)
+        os.close(fd); fd = nxt
+    os.replace(src, parts[-1], dst_dir_fd=fd)
+finally:
+    os.close(fd)
+PY
+  done < <(find "${SRC}" -type f)
+  rmdir "${APPLY_TMP_DIR}"
+  APPLY_TMP_DIR=""
+fi
+
+printf '{"ok":true,"files":%d,"bytes":%d,"created":%d,"overwritten":%d}\n' \
+  "${FILES}" "${BYTES}" "${CREATED}" "${OVERWRITTEN}"

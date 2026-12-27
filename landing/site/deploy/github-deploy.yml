@@ -1,0 +1,66 @@
+# ============================================================================
+#  GitHub Actions — сборка и деплой на свой VDS по SSH.
+#  Чтобы активировать: скопируйте в .github/workflows/deploy.yml
+#  (в папке deploy/ этот файл НЕ выполняется).
+#
+#  Секреты репозитория (Settings → Secrets and variables → Actions):
+#    SSH_HOST, SSH_USER, SSH_KEY (приватный ключ), плюс любые PUBLIC_* для сборки.
+#  Режим (static/ssr) задаётся переменной MODE ниже — держите в синхроне с сервером.
+# ============================================================================
+name: build-deploy
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MODE: static                 # static | ssr
+  SITE_NAME: mysite
+  REMOTE_ROOT: /var/www/mysite
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run check       # типы/валидация — падаем на ошибках
+      - run: npm run build       # + postbuild (IndexNow)
+        env:
+          PUBLIC_YANDEX_METRIKA_ID: ${{ secrets.PUBLIC_YANDEX_METRIKA_ID }}
+          PUBLIC_CONTACT_ENDPOINT: ${{ secrets.PUBLIC_CONTACT_ENDPOINT }}
+          INDEXNOW_KEY: ${{ secrets.INDEXNOW_KEY }}
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts
+
+      # ── STATIC: залить dist/, рестарт не нужен ──
+      - name: Deploy (static)
+        if: env.MODE == 'static'
+        run: |
+          rsync -avz --delete -e "ssh -i ~/.ssh/id_ed25519" \
+            dist/ "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${REMOTE_ROOT}/dist/"
+
+      # ── SSR: залить билд + манифесты, поставить prod-deps, рестартнуть сервис ──
+      - name: Deploy (ssr)
+        if: env.MODE == 'ssr'
+        run: |
+          tar czf /tmp/deploy.tar.gz dist/ package.json package-lock.json
+          scp -i ~/.ssh/id_ed25519 /tmp/deploy.tar.gz \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${REMOTE_ROOT}/"
+          ssh -i ~/.ssh/id_ed25519 "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" \
+            "cd ${REMOTE_ROOT} && tar xzf deploy.tar.gz --no-same-owner && rm deploy.tar.gz && \
+             npm ci --omit=dev --silent && sudo systemctl restart ${SITE_NAME}"

@@ -1,0 +1,39 @@
+[Unit]
+Description=FrostDeploy Client Portal - CMS access for site owners' clients
+After=network.target frostdeploy.service
+
+[Service]
+Type=simple
+User=frostdeploy
+WorkingDirectory=/opt/frostdeploy/current/portal
+ExecStart=/usr/bin/node portal.js
+Environment=HOME=/var/lib/frostdeploy-portal
+# env у данных (НЕ в /opt): переживает update/rollback и пишется панелью без sudo
+EnvironmentFile=/var/lib/frostdeploy-portal/portal.env
+# Everything this service creates is group-readable at most, never
+# world-readable: the SQLite DB (ssh_keys, env_variables, sessions) and its
+# -wal/-shm sidecars are recreated by SQLite at runtime, so a 640 chmod applied
+# by hand is lost on the next restart unless the process umask enforces it.
+# 0027 = rwxr-x--- on dirs, rw-r----- on files (audit H-1).
+UMask=0027
+
+Restart=on-failure
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fd-portal
+
+# Sandboxing
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/frostdeploy-portal
+
+# Resource limits
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

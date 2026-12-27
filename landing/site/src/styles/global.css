@@ -1,0 +1,478 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   ШРИФТЫ — self-hosted, latin + cyrillic
+   --------------------------------------------------------------------------
+   Onest — переменный (400..800), одним файлом на подмножество: весь диапазон
+   насыщенностей прототипа стоит 48 КБ вместо пяти статических начертаний.
+   IBM Plex Mono — только код и терминал, два начертания.
+
+   Файлы лежат в src/assets/fonts/, НЕ в public/: immutable-кэш получают
+   только /_astro/-ассеты (PERFORMANCE.md §3). Хотлинк Google Fonts запрещён
+   (скорость + 152-ФЗ), см. AGENT-PLAYBOOK §3.2.
+
+   unicode-range режет загрузку по факту: страница на русском тянет
+   кириллический файл и не трогает латинский, пока на ней нет латиницы.
+   ========================================================================== */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexMono-400-cyrillic.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexMono-400-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexMono-500-cyrillic.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../assets/fonts/IBMPlexMono-500-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Onest';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('../assets/fonts/Onest-400-800-cyrillic.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Onest';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('../assets/fonts/Onest-400-800-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ==========================================================================
+   DESIGN TOKENS — Tailwind v4 @theme
+   --------------------------------------------------------------------------
+   This is the single source of truth for the brand. Rebrand a whole site by
+   editing the values below — every component consumes these tokens, never
+   hard-coded colors. Each token generates a utility:
+     --color-accent  →  bg-accent / text-accent / border-accent
+     --font-heading  →  font-heading
+     --radius-lg     →  rounded-lg
+   ========================================================================== */
+@theme {
+  /* ── Поверхности и текст ──
+     Прототип landing/prototype-v9: бумажный фон, ink-текст, белые карточки.
+     Тема одна на всю страницу; тёмное на сайте — только предмет (скриншоты
+     панели, блоки кода, ink-плиты CTA), а не инверсия секции. */
+  --color-paper: #f4f4f2;   /* фон страницы              → bg-paper   */
+  --color-surface: #ffffff; /* карточки, ячейки решётки  → bg-surface */
+  --color-plate: #ebebe9;   /* плита под мокапом девайса → bg-plate   */
+  --color-ink: #111110;     /* основной текст            → text-ink   */
+  --color-muted: #5c5c58;   /* вторичный текст           → text-muted */
+
+  /* Две толщины линий — волосок для решёток и таблиц, сильная для рамок. */
+  --color-line: rgb(17 17 16 / 0.09);        /* → border-line        */
+  --color-line-strong: rgb(17 17 16 / 0.18); /* → border-line-strong */
+
+  /* ── Акцент ──
+     В v9 акцент — это инверсия: главная кнопка, колонка Freim в таблице и
+     ink-плиты залиты основным чернильным цветом. Отдельного «фирменного»
+     оттенка у продукта нет и заводить его не надо. */
+  --color-accent: #111110;
+  --color-accent-ink: #ffffff;
+
+  /* ── Функциональные ──
+     Зелёный — единственный хроматический цвет страницы и означает ровно одно:
+     «работает» (загоревшийся этап конвейера, статус проекта). Больше нигде. */
+  --color-success: #0e9f6e;
+  --color-danger: #c0392b;
+  --color-warning: #b45309;
+  --color-info: #1d4ed8;
+
+  /* ── Типографика ──
+     Один гротеск на всё, моноширинный только для кода и терминала. */
+  --font-heading: 'Onest', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
+    Roboto, Helvetica, Arial, sans-serif;
+  --font-body: 'Onest', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
+    Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* ── Раскладка ── */
+  --container-max: 1296px;
+
+  /* ── Радиусы: закон формы ──
+     Ровно две ступени. Управление (кнопки, поля, код, ячейки) — md.
+     Плоскости (плиты, кадры, таблица, карточки) — lg. Пилюль нет. */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+}
+
+/* ==========================================================================
+   BASE
+   ========================================================================== */
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    /* `scroll-behavior: smooth` убрана 26.08.2026 (docs/recipes/scroll-pitfalls.md
+       §3). Она делала анимированным ЛЮБОЙ `scrollTo(0, y)` из кода, а плавную
+       прокрутку обрывает первый же чужой вызов — `ScrollTrigger.refresh()` по
+       `load`, восстановление позиции, доехавшая картинка. Доводящий цикл в
+       src/lib/scroll-to.ts пишет позицию каждый кадр, и при `smooth` каждый его
+       кадр становился новой прерванной анимацией. Плавность там, где она нужна,
+       даёт сам scroll-to.ts своей rAF-анимацией. */
+    /* Offset for the fixed header when jumping to #anchors. Reads the
+       header's real measured height (Header.astro's syncHdrH), falling back
+       to 5rem before the sync script has run (e.g. no-JS). */
+    scroll-padding-top: var(--hdr-h, 5rem);
+  }
+
+  body {
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    /* Ритм прототипа v9. Отличие от прежних 1.6 накапливалось дрейфом в
+       несколько пикселей к третьему абзацу блока. */
+    line-height: 1.65;
+    font-family: var(--font-body);
+    line-height: 1.6;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-heading);
+    line-height: 1.15;
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  a {
+    color: inherit;
+  }
+
+  ::selection {
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+}
+
+/* ==========================================================================
+   REUSABLE COMPONENT CLASSES
+   Small, framework-agnostic primitives used across sections. Prefer Tailwind
+   utilities in markup; reach for these only for repeated multi-property
+   patterns.
+   ========================================================================== */
+
+/* Centered content container. */
+.container-page {
+  width: 100%;
+  max-width: var(--container-max);
+  margin-inline: auto;
+  /* Поле прототипа: 20px на телефоне, 48px на десктопе, плавно между. */
+  padding-inline: clamp(1.25rem, 4vw, 3rem);
+}
+
+/* Вертикальный ритм секций — шаг прототипа v9 (88px → 152px). */
+.section {
+  padding-block: clamp(5.5rem, 9vw, 9.5rem);
+}
+/* Соседние секции без двойного отступа: на лендинге блоки идут вплотную,
+   верхнее поле снимается у всех, кроме первой секции после hero. */
+.section--tight-top {
+  padding-top: 0;
+}
+
+/* ── Buttons ── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  /* Высота, а не вертикальный padding: кнопка-ссылка и кнопка-элемент формы
+     считают padding по-разному и разъезжались на пиксель в одном ряду. */
+  height: 52px;
+  padding-inline: 24px;
+  border-radius: var(--radius-md);
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  transition: transform 0.15s ease, background-color 0.2s ease, color 0.2s ease,
+    border-color 0.2s ease;
+  cursor: pointer;
+  text-align: center;
+}
+.btn:active {
+  transform: translateY(1px);
+}
+.btn-primary {
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
+}
+.btn-primary:hover {
+  filter: brightness(0.94);
+}
+/* Компактный размер — шапка и вторичные действия внутри секций. */
+.btn-sm {
+  height: 42px;
+  padding-inline: 18px;
+  font-size: 0.9375rem;
+}
+.btn-outline {
+  /* border-color, а не шорткат `border`: шорткат сбрасывал border-style и
+     цвет разом и глушил утилиты Tailwind вроде `border-paper` — на светлой
+     раскладке hero обводка из-за этого была мёртвой. */
+  border-width: 1px;
+  border-style: solid;
+  border-color: var(--color-line-strong);
+  color: var(--color-ink);
+}
+.btn-outline:hover {
+  background: var(--color-ink);
+  color: var(--color-paper);
+}
+/* Кнопка на чернильной плите. `.btn-primary` там залит тем же цветом, что и
+   плита, и кнопка исчезает — остаётся висящий в воздухе текст. Проверка
+   контраста CTA обязательна, а не желательна. */
+.btn-invert {
+  background: var(--color-accent-ink);
+  color: var(--color-accent);
+  border: 1px solid var(--color-accent-ink);
+}
+.btn-invert:hover {
+  background: #e4e4e1;
+  border-color: #e4e4e1;
+}
+.btn-ghost {
+  color: var(--color-accent);
+}
+.btn-ghost:hover {
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+}
+
+/* ── Типографика секций ──
+   Три класса вместо повторения одного и того же clamp в каждой секции.
+   Заведены после того, как паттерн независимо всплыл в четырёх компонентах
+   (правило AGENT-PLAYBOOK §3.4: повторился 3+ раза — стал классом). */
+.t-h2 {
+  font-family: var(--font-heading);
+  font-weight: 800;
+  font-size: clamp(1.85rem, 3.3vw, 2.9rem);
+  letter-spacing: -0.035em;
+  line-height: 1.03;
+  text-wrap: balance;
+}
+.t-lead {
+  font-size: clamp(1.0625rem, 1.25vw, 1.28rem);
+  line-height: 1.62;
+  color: var(--color-muted);
+}
+.t-body {
+  font-size: 1.0625rem;
+  line-height: 1.7;
+  color: var(--color-muted);
+}
+
+/* Шапка секции: ширина колонки текста и отбивка до тела блока. */
+.section-head {
+  max-width: 46rem;
+}
+.section-head + * {
+  margin-top: clamp(2.5rem, 4.5vw, 4rem);
+}
+
+/* Необязательные надпись и подзаголовок остаются в разметке ради data-cms,
+   но пустыми не занимают места и не рвут вертикальный ритм. */
+.section-head :empty {
+  display: none;
+}
+
+/* Кадр скриншота продукта: тёмный предмет на бумаге. Второй вариант — для
+   кадра, лежащего на ink-плите, где чёрная тень не читается. */
+.shot {
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgb(17 17 16 / 0.14);
+}
+.shot-on-ink {
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+}
+
+/* ── Card ── */
+.card {
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+/* Eyebrow label above section headings. */
+.eyebrow {
+  font-family: var(--font-heading);
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+/* Horizontal-scroll gallery (CSS-only, 0 JS). */
+.scroll-x {
+  display: flex;
+  gap: 1rem;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+.scroll-x > * {
+  scroll-snap-align: start;
+  flex: 0 0 auto;
+}
+
+/* FAQ accordion animation (vanilla JS toggles [hidden]/max-height). */
+.faq-answer {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.3s ease;
+}
+.faq-answer.open {
+  grid-template-rows: 1fr;
+}
+.faq-answer > div {
+  overflow: hidden;
+}
+
+/* Sticky stacked showcase cards. `top` здесь не задаём: StackedShowcase.astro
+   всегда проставляет его инлайн-стилем (`var(--hdr-h, 5rem)`, у второй и
+   третьей карточки — `calc(... + Nrem)`), так что статичное значение в этом
+   правиле было бы мёртвым — всегда перекрыто. Тот же дефолт-фолбэк 5rem
+   живёт у `.faq-ask` (FAQSection.astro) и `.steps-visual`/`/* Mobile sticky CTA bar. Visible by default (no-JS / no-hero-found fallback —
+   see MobileStickyCTA.astro's doc-comment); `.mcta-hidden` is added/removed
+   by that component's IntersectionObserver while its hero is on screen. */
+/* ── Scroll-reveal system (FNO pattern) ──
+   Opt-in: add data-reveal to any element; stagger siblings with
+   style="transition-delay: 70ms". Hidden state applies ONLY under
+   html.reveal-ready (set by BaseLayout when JS is on and motion allowed),
+   so no-JS visitors, crawlers, and reduced-motion users always see content. */
+:root.reveal-ready [data-reveal] {
+  opacity: 0;
+  transform: translateY(20px);
+  transition: opacity 0.6s ease, transform 0.6s ease;
+}
+:root.reveal-ready [data-reveal].is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* ── content-visibility: закадровые секции длинных страниц (Les-Mubles) ──
+   На длинной «простыне» браузер считает стиль и layout ВСЕГО документа до
+   первого кадра. `content-visibility: auto` разрешает пропускать всё вне
+   вьюпорта и досчитывать по мере приближения — на Les-Mubles это срезало
+   основную часть style/layout-задержки первого кадра (~600 мс при CPU 4x).
+
+   Опт-ин: класс `cv-auto` на закадровые секции + пер-секционная переменная
+   --cv-h с ФАКТИЧЕСКОЙ высотой контента (мерить в devtools на десктопе и
+   мобиле; keyword `auto` запомнит реальную высоту после первого рендера,
+   число работает лишь до него; враньё в числе = дёргающийся скроллбар).
+
+   Что важно не сломать:
+   • Секции с пином ScrollTrigger НЕ помечать — пин меряет высоту секции,
+     пропуск рендера ломает расчёт длины пина.
+   • `:root.cv-off` — предохранитель для якорей (скрипт в BaseLayout.astro):
+     прыжок по #hash считается по оценочным высотам, поэтому первое же
+     якорное взаимодействие снимает оптимизацию со страницы. */
+@supports (content-visibility: auto) {
+  .cv-auto {
+    content-visibility: auto;
+    contain-intrinsic-size: auto var(--cv-h, 1000px);
+  }
+  :root.cv-off .cv-auto {
+    content-visibility: visible;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ==========================================================================
+   PH-SLOT — плейсхолдер ассета (силуэт из SilhouetteSprite.astro)
+   --------------------------------------------------------------------------
+   `.ph`/`.ph-slot`/`.ph-slot.clay` — блок под фото/иллюстрацию, которых ещё
+   нет: тонированная плашка с силуэтом по центру вместо серого прямоугольника
+   или сломанной картинки. Портировано из проекта Les-Mubles; фон собран из
+   существующих токенов темы через color-mix(), поэтому работает с любым
+   --color-accent без новых переменных в @theme.
+
+   Разметка:
+     <span class="ph ph-slot" role="img" aria-label="…">
+       <svg style="color:var(--color-accent)" aria-hidden="true">
+         <use href="#sl-coin" />
+       </svg>
+     </span>
+   Цвет силуэта задаётся инлайновым `color` на потребляющем <svg> (см.
+   комментарий в SilhouetteSprite.astro) — сам `.ph-slot` красит только фон.
+   `.clay` — светлый вариант плашки (для карточек на тёмном фоне секции).
+   `@layer components`, чтобы утилити-классы Tailwind по умолчанию побеждали
+   по порядку источников, если это когда-нибудь понадобится. */
+@layer components {
+  .ph {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--radius-lg);
+    background: var(--color-ink);
+  }
+  .ph-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background:
+      radial-gradient(120% 85% at 50% 8%, color-mix(in srgb, var(--color-accent) 22%, transparent), transparent 62%),
+      radial-gradient(140% 110% at 50% 112%, color-mix(in srgb, black 45%, transparent), transparent 60%),
+      var(--color-ink);
+  }
+  .ph-slot svg {
+    width: 64%;
+    aspect-ratio: 4 / 3;
+    height: auto;
+    max-height: 72%;
+    display: block;
+  }
+  .ph-slot.clay {
+    background:
+      radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--color-accent) 25%, transparent), transparent 55%),
+      var(--color-surface);
+  }
+}

@@ -1,0 +1,286 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1775079591558,
+      "tag": "0000_steep_impossible_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1775640869352,
+      "tag": "0001_previous_omega_flight",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1776000000000,
+      "tag": "0002_add_systemd_options",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1784620355555,
+      "tag": "0003_v2-new-tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1784620376421,
+      "tag": "0004_v2-drop-deploy-locks",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1784620394235,
+      "tag": "0005_v2-projects-columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1784620439663,
+      "tag": "0006_v2-drop-legacy-columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1784667926972,
+      "tag": "0007_v2-server-profile",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1784669197378,
+      "tag": "0008_v2-project-deploy-target",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1784670904777,
+      "tag": "0009_v2-project-unix-user",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1784671551140,
+      "tag": "0010_v2-project-resource-limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1784718621441,
+      "tag": "0011_v2-sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1784797017966,
+      "tag": "0012_v2-project-portal-key",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1784797018966,
+      "tag": "0013_v2-domain-redirects",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1784897612490,
+      "tag": "0014_v2-project-runtime-role",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1784915939861,
+      "tag": "0015_v2-services-table",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1784915987234,
+      "tag": "0016_v2-services-backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1784917053532,
+      "tag": "0017_v2-env-service-scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1784917113532,
+      "tag": "0018_v2-login-attempts",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1785000000000,
+      "tag": "0019_v2-redirect-default-307",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1785100000000,
+      "tag": "0020_v2-env-redeploy",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1785200000000,
+      "tag": "0021_v2-service-static-assets",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1785300000000,
+      "tag": "0022_v2-backup-runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1785400000000,
+      "tag": "0023_v2-backup-runs-predeploy",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1785500000000,
+      "tag": "0024_v2-restore-runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1785600000000,
+      "tag": "0025_v2-webhook-autodeploy",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1785700000000,
+      "tag": "0026_v2-github-app",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1785800000000,
+      "tag": "0027_v2-users",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1785900000000,
+      "tag": "0028_v2-traffic-stats",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1786000000000,
+      "tag": "0029_v2-databases",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1786100000000,
+      "tag": "0030_v2-project-favicons",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1786200000000,
+      "tag": "0031_v2-service-sort-order",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1786300000000,
+      "tag": "0032_v2-restore-runs-created-overwritten",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1786400000000,
+      "tag": "0033_v2-restore-drills-server-instance",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1786500000000,
+      "tag": "0034_v2-server-platform-domain",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1786600000000,
+      "tag": "0035_v2-project-screenshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1786700000000,
+      "tag": "0036_v2-service-config-dirty",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1786800000000,
+      "tag": "0037_v2-project-github-repo-id",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1786900000000,
+      "tag": "0038_v2_totp_replay_guard",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1787000000000,
+      "tag": "0039_v2_server_ssh_host_key",
+      "breakpoints": true
+    }
+  ]
+}

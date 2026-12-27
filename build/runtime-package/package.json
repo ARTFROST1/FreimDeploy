@@ -1,0 +1,11 @@
+{
+  "name": "frostdeploy-runtime",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.23.4 <23"
+  },
+  "dependencies": {
+    "better-sqlite3": "11.10.0"
+  }
+}

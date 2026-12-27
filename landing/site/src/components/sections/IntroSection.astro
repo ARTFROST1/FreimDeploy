@@ -1,0 +1,193 @@
+---
+/**
+ * INTRO — two-column "text + image". Good for a value proposition or a short
+ * story with a supporting visual. Reverse column order on wide screens with
+ * the `flip` prop.
+ *
+ * ---------------------------------------------------------------------------
+ *  ВАРИАНТЫ (пропом, не вторым файлом — см. AGENT-PLAYBOOK §9)
+ * ---------------------------------------------------------------------------
+ *  `tone="ink"` — весь разворот становится чернильной плитой (`bg-accent`) со
+ *  светлым текстом. Это НЕ украшение: единственная причина инверсии —
+ *  контраст. Скриншот CMS-кабинета клиента сам по себе светлый и на бумажном
+ *  фоне страницы растворялся; на ink-плите он читается как предмет. Вторичный
+ *  текст на плите — `text-accent-ink` с прозрачностью (70 % и 62 %, оба
+ *  дают ≥7:1 к `#111110`, то есть AAA, а не только AA).
+ *
+ *  `facts` — необязательный список карточек под абзацем (заголовок +
+ *  пояснение, разделённые волосяной линией). Данные приходят ПРОПОМ: сама
+ *  секция в коллекцию не ходит, иначе второй экземпляр компонента на той же
+ *  странице (у него свой `cmsScope`) получил бы чужие карточки — ровно тот
+ *  сорт тихой порчи, о котором §5.5. Префикс `data-cms` фактов настраивается
+ *  `factsScope` по той же причине.
+ *
+ *  `eyebrow={null}` — надпись над заголовком не рендерится вовсе. Нужно там,
+ *  где у блока-источника нет поля `eyebrow` (например `sections.cms`): иначе
+ *  в разметку уехал бы `data-cms` на несуществующее поле схемы. Пустая
+ *  строка (дефолт `sections.intro.eyebrow`) по-прежнему рендерится — на ней
+ *  держится рот-гвард `annotations.test.ts`.
+ * ---------------------------------------------------------------------------
+ */
+import { getEntry } from 'astro:content';
+import ContentImage from '../ui/ContentImage.astro';
+import type { ImageSource } from '../../lib/images/resolve';
+import { localeFrom } from '../../i18n';
+import { tEntry } from '../../lib/i18n-content';
+
+const locale = localeFrom(Astro.currentLocale);
+const T = (await tEntry(locale, 'sections')).intro;
+
+/** Карточка-факт: форма совпадает с элементом коллекции `highlights`, но тип
+ *  структурный — компонент не привязан к конкретной коллекции. */
+export interface IntroFact {
+  id: string;
+  title: string;
+  description: string;
+}
+
+interface Props {
+  /** `null` — не рендерить надпись вовсе (у блока-источника нет такого поля). */
+  eyebrow?: string | null;
+  title?: string;
+  body?: string;
+  image?: ImageSource;
+  imageAlt?: string;
+  flip?: boolean;
+  /** `default` — текст и картинка на бумаге; `ink` — чернильная плита. */
+  tone?: 'default' | 'ink';
+  /** Карточки-факты под абзацем. Пустой массив = блока нет. */
+  facts?: IntroFact[];
+  /** Коллекция, к которой привязаны `data-cms` фактов. */
+  factsScope?: string;
+  /** Якорь секции. */
+  id?: string;
+  /** Снять верхний отступ секции (блоки лендинга идут вплотную). */
+  tightTop?: boolean;
+  /**
+   * Which `collection::field` prefix the data-cms attributes below bind to.
+   * Defaults to the home page's `sections.intro` block. Pass a different
+   * scope (e.g. "pages::about.intro") when reusing this component on another
+   * page with its own copy — see docs/CMS-BUILDING.md "переиспользуемые
+   * компоненты на нескольких страницах".
+   */
+  cmsScope?: string;
+}
+const {
+  eyebrow = T.eyebrow,
+  title = T.title,
+  body = T.body,
+  image = '/images/placeholder.svg',
+  imageAlt = '',
+  flip = false,
+  tone = 'default',
+  facts = [],
+  factsScope = 'highlights',
+  id,
+  tightTop = false,
+  cmsScope = 'sections::intro',
+} = Astro.props;
+
+const ink = tone === 'ink';
+---
+<section id={id} class:list={['section', tightTop && 'section--tight-top']}>
+  <div class="container-page">
+    <div
+      class:list={[
+        'grid items-center',
+        ink ? 'intro-plate rounded-lg bg-accent text-accent-ink' : 'gap-10 md:grid-cols-2 md:gap-14',
+      ]}
+      data-reveal
+    >
+      <div class={flip ? 'md:order-2' : ''}>
+        {eyebrow !== null && (
+          <p class="eyebrow mb-3" data-cms={`${cmsScope}.eyebrow`}>{eyebrow}</p>
+        )}
+        <h2
+          class:list={ink ? 'intro-title' : 'text-3xl font-bold md:text-4xl'}
+          data-cms={`${cmsScope}.title`}
+        >{title}</h2>
+        <p
+          class:list={ink ? 'intro-body mt-6' : 'mt-5 text-lg text-muted'}
+          data-cms={`${cmsScope}.body`}
+        >{body}</p>
+
+        {facts.length > 0 && (
+          <div class="mt-8 grid">
+            {facts.map((fact) => (
+              <div class="border-t border-accent-ink/14 py-4">
+                <b
+                  class="block text-[1.0625rem] font-bold tracking-[-0.01em]"
+                  data-cms={`${factsScope}:${fact.id}:title`}
+                >{fact.title}</b>
+                <p
+                  class="mt-[3px] text-[0.9375rem] text-accent-ink/62"
+                  data-cms={`${factsScope}:${fact.id}:description`}
+                >{fact.description}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <slot />
+      </div>
+      <div class={flip ? 'md:order-1' : ''}>
+        <ContentImage
+          src={image}
+          alt={imageAlt}
+          widths={ink ? [480, 800, 1200, 1600] : [480, 800, 1200]}
+          sizes={ink ? '(min-width: 1000px) 58vw, 100vw' : '(min-width: 768px) 50vw, 100vw'}
+          width={1200}
+          height={800}
+          class={ink ? 'intro-shot' : 'w-full rounded-xl border border-line object-cover'}
+        />
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  /* ---------- tone="ink": чернильная плита ----------
+     Геометрия снята с прототипа v9 (`.cms`): плита в поле контейнера,
+     колонки 0.85 / 1.15 (текст уже картинки), общий шов — тот же
+     `--gap-w` прототипа. Слом на одну колонку — 999px: это ширина, на
+     которой скриншот кабинета перестаёт быть читаемым рядом с текстом. */
+  .intro-plate {
+    padding: clamp(28px, 4vw, 64px);
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    gap: clamp(40px, 5vw, 88px);
+  }
+  @media (max-width: 999px) {
+    .intro-plate {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  /* Заголовок и абзац разворота — шкала прототипа (`.t-h2`/`.t-body`).
+     Локально, а не глобальным классом: см. отчёт агента — кандидат в
+     `global.css`, когда эта же пара понадобится третьей секции. */
+  .intro-title {
+    font-weight: 800;
+    font-size: clamp(1.85rem, 3.3vw, 2.9rem);
+    letter-spacing: -0.035em;
+    line-height: 1.03;
+  }
+  .intro-body {
+    font-size: 1.0625rem;
+    line-height: 1.7;
+    /* 70 % белого над #111110 = #b7b7b7 → 9.4:1, WCAG AAA. */
+    color: color-mix(in srgb, var(--color-accent-ink) 70%, transparent);
+  }
+
+  /* Кадр кабинета: белая подложка (скриншот сам светлый, шов не виден),
+     светлая волосяная рамка и глубокая тень — на ink-плите обычная тень
+     стартера не читается. */
+  .intro-shot {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: var(--radius-lg);
+    background: var(--color-surface);
+    border: 1px solid color-mix(in srgb, var(--color-accent-ink) 22%, transparent);
+    box-shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+  }
+</style>

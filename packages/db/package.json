@@ -1,0 +1,27 @@
+{
+  "name": "@fd/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "generate": "node -e \"console.error('drizzle-kit generate заморожен (§8.6). Он падает на резолве @fd/shared: схема импортирует DEFAULT_REDIRECT_STATUS, а CJS-загрузчик drizzle-kit не понимает ESM-специфаторы вида ./types/index.js. Снапшоты не обновлялись с 0017, миграции с 0018 пишутся РУКАМИ — как это делать, написано в docs/map/db.md.'); process.exit(1)\"",
+    "migrate": "tsx src/migrate.ts",
+    "seed": "tsx src/seed.ts",
+    "studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@fd/shared": "workspace:*",
+    "better-sqlite3": "^11.10.0",
+    "drizzle-orm": "^0.45.4"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.23.15"
+  }
+}

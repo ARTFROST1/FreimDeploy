@@ -1,0 +1,1055 @@
+{
+  "version": 1,
+  "uploads": {
+    "dir": "src/assets",
+    "valuePrefix": ""
+  },
+  "collections": {
+    "hero": {
+      "kind": "singleton",
+      "label": "Первый экран",
+      "filePath": "src/content/home/hero.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "badge": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Надпись над заголовком (бейдж)"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Главный заголовок"
+          },
+          "subtitle": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Подзаголовок — одно-два предложения"
+          },
+          "ctaPrimary": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Текст главной кнопки"
+          },
+          "ctaSecondary": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Текст второй кнопки"
+          },
+          "caption": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Подпись под скриншотом на первом экране"
+          }
+        },
+        "required": [
+          "badge",
+          "title",
+          "subtitle",
+          "ctaPrimary",
+          "ctaSecondary",
+          "caption"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sections": {
+      "kind": "singleton",
+      "label": "Тексты разделов",
+      "filePath": "src/content/home/sections.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "features": {
+            "type": "object",
+            "properties": {
+              "eyebrow": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Надпись над заголовком"
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "subtitle": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Подзаголовок"
+              }
+            },
+            "required": [
+              "eyebrow",
+              "title",
+              "subtitle"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Преимущества»"
+          },
+          "intro": {
+            "type": "object",
+            "properties": {
+              "eyebrow": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Надпись над заголовком"
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              }
+            },
+            "required": [
+              "eyebrow",
+              "title",
+              "body"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «О нас»"
+          },
+          "cta": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "subtitle": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Подзаголовок"
+              }
+            },
+            "required": [
+              "title",
+              "subtitle"
+            ],
+            "additionalProperties": false,
+            "description": "Финальный призыв к действию"
+          },
+          "faq": {
+            "type": "object",
+            "properties": {
+              "eyebrow": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Надпись над заголовком"
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              }
+            },
+            "required": [
+              "eyebrow",
+              "title"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Вопросы и ответы»"
+          },
+          "stats": {
+            "type": "object",
+            "properties": {
+              "eyebrow": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Надпись над заголовком"
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              }
+            },
+            "required": [
+              "eyebrow",
+              "title"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Цифры»"
+          },
+          "partners": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Нам доверяют» (логотипы партнёров)"
+          },
+          "cms": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              }
+            },
+            "required": [
+              "title",
+              "body"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Встроенная CMS для клиента»"
+          },
+          "deploy": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              }
+            },
+            "required": [
+              "title",
+              "body"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Деплой»"
+          },
+          "demo": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Приписка под кнопкой"
+              }
+            },
+            "required": [
+              "title",
+              "body",
+              "note"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Живое демо»"
+          },
+          "install": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              }
+            },
+            "required": [
+              "title",
+              "body"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Установка»"
+          },
+          "security": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              },
+              "layers": {
+                "type": "object",
+                "properties": {
+                  "server": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Слой «Сервер» — что защищено"
+                  },
+                  "panel": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Слой «Панель» — что защищено"
+                  },
+                  "secrets": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Слой «Секреты» — что защищено"
+                  },
+                  "site": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Слой «Сайт клиента» — что защищено"
+                  }
+                },
+                "required": [
+                  "server",
+                  "panel",
+                  "secrets",
+                  "site"
+                ],
+                "additionalProperties": false,
+                "description": "Подписи слоёв на схеме защиты"
+              }
+            },
+            "required": [
+              "title",
+              "body",
+              "layers"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Безопасность»"
+          },
+          "compare": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок"
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "Абзац текста"
+              },
+              "limitsTitle": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Заголовок блока «Когда не нужен»"
+              }
+            },
+            "required": [
+              "title",
+              "body",
+              "limitsTitle"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Сравнение с конкурентами»"
+          }
+        },
+        "required": [
+          "features",
+          "intro",
+          "cta",
+          "faq",
+          "stats",
+          "partners",
+          "cms",
+          "deploy",
+          "demo",
+          "install",
+          "security",
+          "compare"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "features": {
+      "kind": "array",
+      "label": "Преимущества",
+      "filePath": "src/content/home/features.json",
+      "maxItems": 20,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "icon": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Иконка (SVG-путь 24×24 или один эмодзи)"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Заголовок преимущества"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Пояснение в одно-два предложения"
+          }
+        },
+        "required": [
+          "id",
+          "icon",
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "faq": {
+      "kind": "array",
+      "label": "Вопросы и ответы",
+      "filePath": "src/content/home/faq.json",
+      "maxItems": 50,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Вопрос"
+          },
+          "answer": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Ответ"
+          }
+        },
+        "required": [
+          "id",
+          "question",
+          "answer"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "stats": {
+      "kind": "array",
+      "label": "Цифры (факты о компании)",
+      "filePath": "src/content/home/stats.json",
+      "maxItems": 8,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Число (напр. 1200 — анимируется счётчиком; можно текстом, напр. 24/7)"
+          },
+          "suffix": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Знак после числа, напр. \"+\", \"%\", \" лет\" (необязательно)"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Подпись под числом"
+          }
+        },
+        "required": [
+          "id",
+          "value",
+          "label"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "partners": {
+      "kind": "array",
+      "label": "Партнёры («Нам доверяют»)",
+      "filePath": "src/content/home/partners.json",
+      "maxItems": 30,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Название компании"
+          },
+          "logo": {
+            "description": "Логотип (необязательно; без файла — текстовая плашка с названием)",
+            "format": "image",
+            "type": "string",
+            "maxLength": 300
+          },
+          "href": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Ссылка на сайт партнёра (необязательно)"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "highlights": {
+      "kind": "array",
+      "label": "Факты о кабинете клиента",
+      "filePath": "src/content/home/highlights.json",
+      "maxItems": 6,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Заголовок факта"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Пояснение в одно предложение"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "install": {
+      "kind": "array",
+      "label": "Способы установки",
+      "filePath": "src/content/home/install.json",
+      "maxItems": 4,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Заголовок способа"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Пояснение под заголовком"
+          },
+          "codeLabel": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Подпись над блоком кода"
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Команда или промпт целиком"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "codeLabel",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "security": {
+      "kind": "array",
+      "label": "Факты о безопасности",
+      "filePath": "src/content/home/security.json",
+      "maxItems": 12,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "icon": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Иконка (SVG-путь 24×24)"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Что защищено"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Как именно"
+          }
+        },
+        "required": [
+          "id",
+          "icon",
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "compare": {
+      "kind": "array",
+      "label": "Таблица сравнения",
+      "filePath": "src/content/home/compare.json",
+      "maxItems": 20,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Признак сравнения"
+          },
+          "hosted": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Значение для Vercel и Netlify"
+          },
+          "selfHosted": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Значение для Coolify, Dokploy, CapRover"
+          },
+          "freim": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Значение для Freim Deploy"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "hosted",
+          "selfHosted",
+          "freim"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "limits": {
+      "kind": "array",
+      "label": "Когда платформа не подойдёт",
+      "filePath": "src/content/home/limits.json",
+      "maxItems": 8,
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Кому не подойдёт"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Почему именно"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "navigation": {
+      "kind": "singleton",
+      "label": "Навигация (шапка сайта)",
+      "filePath": "src/content/nav/navigation.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ctaLabel": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Текст кнопки «Оставить заявку» в шапке и мобильном меню"
+          },
+          "menu": {
+            "type": "object",
+            "properties": {
+              "panel": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Пункт меню «Панель»"
+              },
+              "cms": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Пункт меню «CMS для клиентов»"
+              },
+              "deploy": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Пункт меню «Деплой»"
+              },
+              "install": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Пункт меню «Установка»"
+              },
+              "compare": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Пункт меню «Сравнение»"
+              }
+            },
+            "required": [
+              "panel",
+              "cms",
+              "deploy",
+              "install",
+              "compare"
+            ],
+            "additionalProperties": false,
+            "description": "Подписи пунктов главного меню (ссылки менять нельзя — только текст)"
+          }
+        },
+        "required": [
+          "ctaLabel",
+          "menu"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "footer": {
+      "kind": "singleton",
+      "label": "Подвал сайта (футер)",
+      "filePath": "src/content/nav/footer.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "columns": {
+            "type": "object",
+            "properties": {
+              "sections": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Заголовок колонки «Разделы»"
+                  },
+                  "links": {
+                    "type": "object",
+                    "properties": {
+                      "panel": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Панель» (футер)"
+                      },
+                      "cms": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «CMS для клиентов» (футер)"
+                      },
+                      "deploy": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Деплой» (футер)"
+                      },
+                      "compare": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Сравнение» (футер)"
+                      },
+                      "demo": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Живое демо» (футер)"
+                      },
+                      "docs": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Документация» (футер)"
+                      }
+                    },
+                    "required": [
+                      "panel",
+                      "cms",
+                      "deploy",
+                      "compare",
+                      "demo",
+                      "docs"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Подписи ссылок колонки «Разделы»"
+                  }
+                },
+                "required": [
+                  "title",
+                  "links"
+                ],
+                "additionalProperties": false,
+                "description": "Колонка «Разделы»"
+              },
+              "legal": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Заголовок колонки «Правовое»"
+                  },
+                  "links": {
+                    "type": "object",
+                    "properties": {
+                      "privacy": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Политика конфиденциальности»"
+                      },
+                      "terms": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "Текст ссылки «Пользовательское соглашение»"
+                      }
+                    },
+                    "required": [
+                      "privacy",
+                      "terms"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Подписи ссылок колонки «Правовое»"
+                  }
+                },
+                "required": [
+                  "title",
+                  "links"
+                ],
+                "additionalProperties": false,
+                "description": "Колонка «Правовое»"
+              }
+            },
+            "required": [
+              "sections",
+              "legal"
+            ],
+            "additionalProperties": false
+          },
+          "copyrightSuffix": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Текст после «© {год} {юрлицо}» в нижней строке футера"
+          }
+        },
+        "required": [
+          "columns",
+          "copyrightSuffix"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "address": {
+      "kind": "singleton",
+      "label": "Адрес",
+      "filePath": "src/content/nav/address.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "full": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Полный адрес одной строкой (футер, карта, страница контактов)"
+          }
+        },
+        "required": [
+          "full"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "legal": {
+      "kind": "singleton",
+      "label": "Реквизиты в правовых документах",
+      "filePath": "src/content/legal/legal.json",
+      "singletonKey": "main",
+      "itemSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "operator": {
+            "type": "object",
+            "properties": {
+              "fullName": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "ФИО предпринимателя полностью (как в ЕГРИП)"
+              },
+              "inn": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "ИНН"
+              },
+              "ogrnip": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "ОГРНИП"
+              },
+              "registrationAddress": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Адрес регистрации по ЕГРИП"
+              }
+            },
+            "required": [
+              "fullName",
+              "inn",
+              "ogrnip",
+              "registrationAddress"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Реквизиты оператора персональных данных»"
+          },
+          "responsible": {
+            "type": "object",
+            "properties": {
+              "fullName": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "ФИО ответственного за обработку персональных данных"
+              }
+            },
+            "required": [
+              "fullName"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Ответственный за обработку данных» (статья 22.1 152-ФЗ)"
+          },
+          "dates": {
+            "type": "object",
+            "properties": {
+              "privacy": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Дата редакции Политики конфиденциальности (без «г.» на конце)"
+              },
+              "terms": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Дата редакции Пользовательского соглашения (без «г.» на конце)"
+              }
+            },
+            "required": [
+              "privacy",
+              "terms"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Даты редакций документов»"
+          },
+          "rkn": {
+            "type": "object",
+            "properties": {
+              "notificationNumber": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Номер уведомления в реестре операторов Роскомнадзора (пусто — строка не показывается)"
+              },
+              "notificationDate": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Дата подачи уведомления в Роскомнадзор (пусто — строка не показывается)"
+              }
+            },
+            "required": [
+              "notificationNumber",
+              "notificationDate"
+            ],
+            "additionalProperties": false,
+            "description": "Блок «Уведомление Роскомнадзора»"
+          }
+        },
+        "required": [
+          "operator",
+          "responsible",
+          "dates",
+          "rkn"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

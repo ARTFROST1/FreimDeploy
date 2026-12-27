@@ -1,0 +1,12 @@
+---
+/**
+ * `/` — главная на языке по умолчанию (русском).
+ *
+ * Состав страницы — в `components/pages/HomePage.astro`: он общий с `/en/`.
+ * Здесь остаётся только маршрут, потому что Astro строит статические
+ * страницы по файлам, а язык берёт из адреса (`Astro.currentLocale`).
+ */
+import HomePage from '../components/pages/HomePage.astro';
+---
+
+<HomePage />

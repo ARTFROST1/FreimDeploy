@@ -1,3 +1,8 @@
+---
+обновлено: 2026-12-27
+связано:
+  - docs/README.md
+---
 # Environment variables
 
 Environment variables are the single most common source of "it works locally, it is broken in

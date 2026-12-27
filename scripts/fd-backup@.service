@@ -1,0 +1,74 @@
+# ЖИВОЙ ФАЙЛ. Шаблонный юнит агента бэкапов; %i — инстанс (platform|sites).
+#
+# Ставится ROOT'ом из harden-host.sh, а НЕ через fd-install-unit: тот хелпер
+# намеренно требует non-root User= из дерева проекта, отвергает
+# AmbientCapabilities/CapabilityBoundingSet и не умеет .timer — то есть по
+# своему контракту обязан отвергнуть ровно этот юнит. Прецедент установки
+# root'ом мимо хелпера — scripts/dist/fd-portal.service.
+#
+# scripts/dist/fd-backup@.service — СИМЛИНК на этот файл: build/assemble.sh
+# кладёт в тарбол scripts/dist/*, а cp разыменовывает симлинки, так что копия
+# ровно одна. Контракт проверяется в
+# scripts/__tests__/backup-provisioning-wiring.test.ts по ОБОИМ путям.
+#
+# Таймер юнит не включает — это делает провижининг с панели, после того как
+# fd-backup-config положил учётки. Юнит без учёток падал бы каждую ночь.
+[Unit]
+Description=FrostDeploy backup agent (%i)
+Documentation=file:///usr/local/lib/frostdeploy/fd-backup
+After=network-online.target
+Wants=network-online.target
+# Единственный канал уведомления о падении на этом этапе — journal;
+# транспорт (почта/телеграм) добавляется этапом 6.
+OnFailure=fd-backup-alert@%i.service
+
+[Service]
+Type=oneshot
+User=fd-backup
+Group=fd-backup
+# S3-креды и пароль репозитория. Файл 0600 root:root — его читает PID 1 до
+# понижения привилегий, а не сам агент.
+EnvironmentFile=/etc/frostdeploy/backup/%i.env
+ExecStart=/usr/local/lib/frostdeploy/fd-backup %i
+
+# ─── Привилегии ──────────────────────────────────────────────────────────────
+# Агент обязан прочитать чужие деревья: /srv/frostdeploy/<project>/shared —
+# 0750 fd-<project>, /etc/frostdeploy/backup — 0700 root. CAP_DAC_READ_SEARCH
+# обходит проверки ЧТЕНИЯ и поиска по каталогам и НИЧЕГО не даёт на запись:
+# писать он может только в /var/lib/frostdeploy-backup (ReadWritePaths), где
+# он владелец. Это и есть причина, по которой VACUUM INTO безопасен для живой
+# БД клиента — открыть её на запись агент не может даже случайно.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# ─── Песочница ───────────────────────────────────────────────────────────────
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# S3 по TCP + резолвер по unix-сокету.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/frostdeploy-backup
+
+# ─── Ресурсы ─────────────────────────────────────────────────────────────────
+# Ночной бэкап не имеет права конкурировать с чужим сайтом за диск.
+IOSchedulingClass=idle
+Nice=10
+# Потолка на уровне юнита НЕТ, и это не забывчивость (аудит 2026-08-17):
+# здесь стоял RuntimeMaxSec=3600, но для Type=oneshot systemd его ИГНОРИРУЕТ
+# («has no effect» в journal) — потолок был бумажным. Настоящий потолок живёт
+# в самом агенте: `timeout $FD_BACKUP_MAX_SEC` (по умолчанию 3600) вокруг
+# restic backup, с RC=124 и причиной в отчёте. TimeoutStartSec обязан
+# оставаться infinity: для oneshot вся работа — это start job, и без infinity
+# большой первый снимок был бы убит как «зависший запуск» через
+# DefaultTimeoutStartSec хоста (часто 90 с).
+TimeoutStartSec=infinity
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fd-backup

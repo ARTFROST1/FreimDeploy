@@ -1,0 +1,244 @@
+---
+/**
+ * Главная — единственная содержательная страница лендинга Freim Deploy.
+ * Компонент, а не страница: маршрутов у неё два (`/` и `/en/`), и оба рендерят
+ * ОДИН этот состав. Копия разметки под каждую локаль разъехалась бы на первой
+ * же правке порядка блоков; здесь различается только источник контента, а его
+ * выбирает `Astro.currentLocale` внутри секций (`src/lib/i18n-content.ts`).
+ *
+ * Порядок блоков и их состав зафиксированы в docs/build/prototype-map.md и
+ * повторяют утверждённый прототип landing/prototype-v9. Правило прототипа:
+ * два соседних блока никогда не повторяют раскладку.
+ *
+ * LCP: единственный eager-кандидат страницы — мокап ноутбука в первом экране
+ * (`HeroSection layout="plate"`, у него `priority` по умолчанию). Все
+ * остальные картинки lazy (docs/PERFORMANCE.md §8).
+ *
+ * Верхний отступ снят у всех секций, кроме первой после маркизы: блоки идут
+ * вплотную, иначе между ними складывается двойной ритм.
+ */
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import JsonLd from '../../components/seo/JsonLd.astro';
+import ContentImage from '../../components/ui/ContentImage.astro';
+import ComparisonTable from '../../components/ui/ComparisonTable.astro';
+
+import HeroSection from '../../components/sections/HeroSection.astro';
+import LogosSection from '../../components/sections/LogosSection.astro';
+import IntroSection from '../../components/sections/IntroSection.astro';
+import StepsSection from '../../components/sections/StepsSection.astro';
+import StatsSection from '../../components/sections/StatsSection.astro';
+import FeaturesSection from '../../components/sections/FeaturesSection.astro';
+import InstallSection from '../../components/sections/InstallSection.astro';
+import SecuritySection from '../../components/sections/SecuritySection.astro';
+import CTASection from '../../components/sections/CTASection.astro';
+import FAQSection from '../../components/sections/FAQSection.astro';
+
+import { url } from '../../lib/url';
+import { SEO_BY_LOCALE } from '../../config/seo';
+import { webSiteSchema, localBusinessSchema } from '../../lib/schema';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry, tList } from '../../lib/i18n-content';
+
+const locale = localeFrom(Astro.currentLocale);
+const L = ui(locale);
+const seo = SEO_BY_LOCALE[locale].home;
+const schemas = [webSiteSchema(), localBusinessSchema()];
+
+const S = await tEntry(locale, 'sections');
+const HIGHLIGHTS = await tList(locale, 'highlights');
+const COMPARE = await tList(locale, 'compare');
+const LIMITS = await tList(locale, 'limits');
+
+/** Этапы деплой-пайплайна — константа продукта: их имена совпадают с этапами
+ *  панели, переводится только пояснение (см. `deploySteps` в i18n/ui.ts). */
+const DEPLOY_STEPS = L.deploySteps;
+
+/** Колонка Freim выделена инверсией — это последняя колонка таблицы. */
+const CMP_HEADERS = L.compareHeaders;
+const CMP_ROWS = COMPARE.map((r) => ({
+  label: r.label,
+  values: [r.hosted, r.selfHosted, r.freim],
+}));
+---
+
+<BaseLayout
+  title={seo.title}
+  description={seo.description}
+  keywords={seo.keywords}
+  ogTitle={seo.ogTitle}
+  ogDescription={seo.ogDescription}
+  ogImage={seo.ogImage}
+  ogImageWidth={seo.ogImageWidth}
+  ogImageHeight={seo.ogImageHeight}
+  ogImageAlt={seo.ogImageAlt}
+>
+  <JsonLd slot="head" schema={schemas} />
+
+  <main>
+    <HeroSection
+      layout="plate"
+      imageAlt="Панель Freim Deploy на ноутбуке: шесть сайтов клиентов, домены, статусы и последние деплои на одном экране"
+    />
+
+    <LogosSection variant="marquee" />
+
+    <IntroSection
+      id="clients"
+      image="product/ssh-topology.svg"
+      imageAlt="Схема: панель Freim Deploy управляет серверами клиентов по SSH"
+    />
+
+    <IntroSection
+      id="cms"
+      tone="ink"
+      tightTop
+      eyebrow={null}
+      cmsScope="sections::cms"
+      title={S.cms.title}
+      body={S.cms.body}
+      facts={HIGHLIGHTS}
+      image="product/cms-portal.png"
+      imageAlt="Кабинет клиента: правка текста прямо на живом сайте"
+    />
+
+    <!-- eyebrow="" намеренно: в прототипе надписей над заголовками нет ни у
+         одной секции, а у StepsSection она есть по умолчанию. -->
+    <StepsSection
+      id="deploy"
+      layout="rail"
+      tightTop
+      eyebrow=""
+      cmsScope="sections::deploy"
+      title={S.deploy.title}
+      body={S.deploy.body}
+      steps={DEPLOY_STEPS}
+    />
+
+    <StatsSection id="numbers" variant="numbers" tightTop />
+
+    <!-- Живое демо: заголовок по центру, кнопка, широкий кадр истории деплоев.
+         Кадр снят с витринной сборки панели и обрезан до 17:5 уже в ассете, а
+         не в CSS: нижняя половина экрана деплоев пустая, и возить её байтами
+         ради того, чтобы срезать в браузере, незачем. -->
+    <section class="section section--tight-top" id="demo">
+      <div class="container-page">
+        <div class="section-head mx-auto text-center" data-reveal>
+          <h2 class="t-h2" data-cms="sections::demo.title">{S.demo.title}</h2>
+          <p class="t-lead mt-6" data-cms="sections::demo.body">{S.demo.body}</p>
+        </div>
+
+        <div class="mt-12 flex justify-center" data-reveal>
+          <a href={url('/demo/')} class="btn btn-primary" data-goal="cta_click" data-goal-source="demo_band">
+            {L.openDemo}
+          </a>
+        </div>
+        <p class="mt-6 text-center text-sm text-muted" data-cms="sections::demo.note">{S.demo.note}</p>
+
+        <div class="demo-shot shot mx-auto mt-12" data-reveal>
+          <ContentImage
+            src="product/deploy-history.png"
+            alt="История деплоев проекта: коммиты, статусы, длительность и триггер"
+            widths={[800, 1200, 1600, 2240]}
+            sizes="(min-width: 1120px) 1120px, 100vw"
+            loading="lazy"
+          />
+        </div>
+      </div>
+    </section>
+
+    <InstallSection id="install" />
+
+    <FeaturesSection id="features" variant="lattice" tightTop />
+
+    <SecuritySection id="security" tightTop />
+
+    <!-- Сравнение: таблица с инвертированной колонкой Freim, под ней —
+         честный список того, кому платформа не подойдёт. -->
+    <section class="section section--tight-top" id="compare">
+      <div class="container-page">
+        <div class="section-head mx-auto text-center" data-reveal>
+          <h2 class="t-h2" data-cms="sections::compare.title">{S.compare.title}</h2>
+          <p class="t-lead mt-6" data-cms="sections::compare.body">{S.compare.body}</p>
+        </div>
+
+        <div class="mt-12" data-reveal>
+          <ComparisonTable
+            headers={CMP_HEADERS}
+            rows={CMP_ROWS}
+            highlight={3}
+            highlightStyle="invert"
+            caption={S.compare.title}
+          />
+        </div>
+
+        <h3 class="t-h2 mt-20 text-2xl md:text-3xl" data-cms="sections::compare.limitsTitle" data-reveal>
+          {S.compare.limitsTitle}
+        </h3>
+        <ul class="limits mt-8" data-reveal>
+          {
+            LIMITS.map((l) => (
+              <li class="limits__i">
+                <b class="limits__t" data-cms={`limits:${l.id}:title`}>
+                  {l.title}
+                </b>
+                <p class="limits__d" data-cms={`limits:${l.id}:description`}>
+                  {l.description}
+                </p>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </section>
+
+    <FAQSection />
+
+    <CTASection />
+  </main>
+</BaseLayout>
+
+<style>
+  /* Кадр демо: широкая полоса, обрезанная по содержательной части. */
+  .demo-shot {
+    max-width: 1120px;
+    aspect-ratio: 17 / 5;
+  }
+  .demo-shot :global(img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: top;
+  }
+
+  /* «Когда не нужен» — две колонки по волоску, без карточек. */
+  .limits {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0 clamp(2.5rem, 5vw, 5.5rem);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  @media (min-width: 900px) {
+    .limits {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+  .limits__i {
+    padding-block: 1.5rem;
+    border-top: 1px solid var(--color-line);
+  }
+  .limits__t {
+    display: block;
+    font-weight: 700;
+    font-size: 1.0625rem;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+  .limits__d {
+    margin: 0.25rem 0 0;
+    font-size: 0.9375rem;
+    color: var(--color-muted);
+  }
+</style>

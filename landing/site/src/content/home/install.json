@@ -1,0 +1,16 @@
+[
+  {
+    "id": "manual",
+    "title": "Руками, за две минуты",
+    "description": "Установщик открыт — его можно прочитать до запуска. Полная инструкция, включая DNS и SSH-туннель, — в репозитории.",
+    "codeLabel": "на сервере, под root",
+    "code": "curl -fsSL https://raw.githubusercontent.com/ARTFROST1/FreimDeploy/main/install.sh | sudo bash"
+  },
+  {
+    "id": "agent",
+    "title": "Или AI-агентом, без рук",
+    "description": "Сайт читается агентами: есть runbook agents.md и готовый промпт. Агент сам проверит DNS и доведёт вас до рабочей панели.",
+    "codeLabel": "промпт для Claude Code, Cursor, Codex",
+    "code": "Установи мне Freim Deploy на сервер и доведи до рабочей\nпанели. Инструкция — artfrost1.github.io/FreimDeploy/agents.md\nМой сервер: root@<IP> · Мой домен: <example.com>"
+  }
+]

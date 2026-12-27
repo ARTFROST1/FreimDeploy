@@ -1,0 +1,113 @@
+# ЖИВОЙ И ЕДИНСТВЕННЫЙ юнит панели: build/assemble.sh везёт в релиз только
+# scripts/dist/*, и этот юнит запускает собранный бандл (plain node, без tsx).
+# Второго юнита (установка из исходников через tsx) больше нет — он ушёл вместе
+# с мёртвым scripts/install.sh, так что синхронизировать здесь больше не с чем.
+# server/src/routes/__tests__/restart-contract.test.ts проверяет, что юнит несёт
+# RestartForceExitStatus, синхронный с RESTART_EXIT_CODE в коде.
+[Unit]
+Description=FrostDeploy - Self-hosted deploy platform
+After=network.target caddy.service
+
+[Service]
+Type=simple
+User=frostdeploy
+WorkingDirectory=/opt/frostdeploy/current
+# Bundled runtime: plain node, no tsx. FD_ASSET_DIR points template/asset
+# resolution at the release dir (see server/src/lib/asset-paths.ts).
+ExecStart=/usr/bin/node server.js
+Environment=HOME=/var/lib/frostdeploy
+Environment=FD_ASSET_DIR=/opt/frostdeploy/current
+EnvironmentFile=/opt/frostdeploy/.env
+# Everything this service creates is group-readable at most, never
+# world-readable: the SQLite DB (ssh_keys, env_variables, sessions) and its
+# -wal/-shm sidecars are recreated by SQLite at runtime, so a 640 chmod applied
+# by hand is lost on the next restart unless the process umask enforces it.
+# 0027 = rwxr-x--- on dirs, rw-r----- on files (audit H-1).
+UMask=0027
+
+Restart=on-failure
+# A restore stages the new database and asks the process to exit so the next
+# boot can swap it in. Exit code 42 means exactly that; without this line
+# systemd treats the clean exit as "job done" and the panel stays down.
+RestartForceExitStatus=42
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=frostdeploy
+
+# Sandboxing
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# NoNewPrivileges is deliberately NOT set. It blocks every setuid binary, sudo
+# included, so the least-privilege sudoers whitelist this service depends on to
+# install and control fd-* units could never be used — deploying a node project
+# onto the panel's own host failed with "the 'no new privileges' flag is set".
+# The whitelist in /etc/sudoers.d/frostdeploy is what bounds the escalation:
+# named systemctl verbs on fd-* units and nothing else.
+# All mutable state lives under /var/lib/frostdeploy: the SQLite DB, S3-backup
+# staging, and guest-build workspaces (FD_GUEST_BUILD_DIR points here, so
+# ProtectHome=true doesn't block builds).
+ReadWritePaths=/var/lib/frostdeploy
+# Projects deployed onto the panel's own host land here (owner mode). Without
+# this ProtectSystem=strict makes the path read-only and every local deploy dies
+# at its first mkdir. The '-' keeps the panel bootable if the directory is
+# missing; install.sh and `frostdeploy update` create it.
+ReadWritePaths=-/srv/frostdeploy
+# Owner-mode node deploys install a per-project unit (fd-<name>.service) via the
+# whitelisted `sudo tee /etc/systemd/system/fd-*.service`. ProtectSystem=strict
+# remounts /etc read-only INSIDE this service's namespace, and sudo does not
+# escape that namespace — so without this the whitelisted write dies with
+# "Read-only file system" and every node-kind deploy onto the panel's own host
+# fails at "Installing unit". Static deploys are unaffected (they never touch
+# /etc). Scoped to exactly the units the sudoers rule already permits.
+ReadWritePaths=/etc/systemd/system
+# fd-backup-config (валидирующий root-хелпер) пишет сюда учётки бэкап-агента.
+# Тот же урок, что строкой выше про /etc/systemd/system, и он был повторён
+# заново (BKP-F7, живой прогон 2026-08-16): ProtectSystem=strict делает /etc
+# read-only ВНУТРИ namespace этого сервиса, а sudo из namespace не выходит —
+# root он там или нет. Без этой строки провижининг агента падал на
+# `mktemp: ... Read-only file system`, и подсистема бэкапов серверов была
+# недостижима с панели в принципе.
+#
+# Секретность каталога держится НЕ на namespace, а на правах: 0700 root:root,
+# а панель работает от `frostdeploy`. Эта строка разрешает запись только
+# root'у-через-sudo (то есть хелперу) и ничего не открывает самой панели —
+# ни на чтение, ни на запись. Каталог создаёт harden-host.sh до старта
+# сервиса; '-' оставляет панель загружаемой, если его почему-то нет.
+ReadWritePaths=-/etc/frostdeploy/backup
+ReadWritePaths=-/etc/frostdeploy/service-env
+# Тот же хелпер чинит здесь права каталога состояния агента (BKP-F8): агент
+# кладёт туда last-<instance>.json — единственный источник, из которого панель
+# узнаёт результат прогона, а базовая линия отдавала каталог группе агента, и
+# панель рисовала красное на успешных бэкапах. Смена группы — операция над
+# инодом каталога, то есть тоже запись, тоже внутри namespace.
+#
+# Самой панели это по-прежнему не даёт ничего: каталог 0750 fd-backup:*, писать
+# в него может только владелец. Строка нужна ровно root-хелперу.
+ReadWritePaths=-/var/lib/frostdeploy-backup
+# Гранулярное восстановление кладёт staged-дерево в ~frostdeploy/.fd-restore, а
+# по passwd дом этого юзера — каталог установки (install.sh: --home-dir
+# ${INSTALL_DIR}). Хелпер fd-restore-apply принимает `--from` только оттуда, и
+# доверять вместо passwd переменной $HOME он не может: это его граница
+# привилегий (BKP-F15 — панель спрашивала как раз $HOME, юнит ставит
+# HOME=/var/lib/frostdeploy, и восстановление не работало ни разу).
+#
+# Открыт РОВНО подкаталог, а не /opt/frostdeploy: рядом лежат релизы и .env, и
+# давать панели право переписывать собственный код — совсем другой разговор.
+# Сам каталог создаёт harden-host.sh (создать его панель не может по этой же
+# причине — родитель read-only).
+ReadWritePaths=-/opt/frostdeploy/.fd-restore
+# Enabling the CMS from the panel writes /var/lib/frostdeploy-portal/portal.env
+# (secrets + admin token) from this process; without this the CMS tab dies with
+# EROFS. '-' keeps the panel bootable on hosts where prepare-host hasn't
+# created the directory yet.
+ReadWritePaths=-/var/lib/frostdeploy-portal
+
+# Resource limits
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

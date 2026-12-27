@@ -1,0 +1,70 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+# ...except scripts/dist/ — tracked source for the release tarball's
+# server-side install/CLI scripts (Task 6), not a build artifact.
+!/scripts/dist/
+!/scripts/dist/**
+
+# SQLite database
+*.db
+*.db-wal
+*.db-shm
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# pnpm
+.pnpm-debug.log
+
+# Vitest
+coverage/
+
+# Drizzle
+drizzle/meta/
+.*
+# CI workflows must still be tracked despite the blanket dotfile ignore above.
+!/.github/
+!/.github/**
+# Track development configuration and environment templates.
+!/.gitignore
+!/.env.example
+!/.nvmrc
+!/.npmrc
+!/.prettierignore
+!/.prettierrc
+!/.husky/
+!/.husky/**
+!/client-portal/.env.example
+!/landing/site/.env.example
+# Root-level underscore dirs (e.g. _research/). Anchored to the repo root so it
+# does NOT match nested __tests__/ directories.
+/_*/
+
+# DB backups (never commit — contain real data)
+*.db.bak-*
+*.db.bak
+
+# Vendor binaries (restic, sqlite3): downloaded + SHA-verified by
+# build/fetch-vendor.sh, staged into the release tarball by build/assemble.sh.
+# Real third-party executables — never committed, only fetched by pin.
+/build/vendor/
+
+# Скриншоты и снапшоты Playwright MCP: агенты снимают их прямо в корень
+# репозитория, когда проверяют UI глазами. Артефакт проверки, не исходник.
+/.playwright-mcp/

@@ -1,0 +1,787 @@
+#!/usr/bin/env bash
+#
+# fd-db <verb> [<slug>] — managed PostgreSQL for one project («БД как сервис»,
+# task П6). The SIXTH validating root helper, after fd-install-unit,
+# fd-create-user, fd-run-build, fd-backup-config and fd-restore-apply.
+#
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-db and
+# whitelisted in /etc/sudoers.d/frostdeploy TWICE, deliberately differently:
+#
+#   * the panel's ssh user gets the whole helper WITHOUT an argument
+#     specification — sudo compares arguments with fnmatch() over the argv
+#     joined into ONE string and without FNM_PATHNAME, so a glob there is
+#     always weaker than validation in code (audit C-3, the same reasoning as
+#     the five helpers before this one);
+#   * the `fd-backup` agent gets `fd-db --dump *` and NOTHING else. It needs a
+#     logical dump of every managed database to put into the nightly snapshot,
+#     and it must never be able to create, drop or re-password one.
+#
+# That second grant is the reason for the argument rule below: this helper
+# accepts EXACTLY one verb and (for the verbs that take one) EXACTLY one
+# NON-EMPTY slug, and refuses anything else BEFORE it does anything at all.
+# Without that rule `fd-db --dump *` would also match `fd-db --dump ok --drop
+# victim` (sudo's `*` spans spaces) and `fd-db --dump ''` (fnmatch's `*`
+# matches the empty string too — review I1). Both are reachable from the
+# NARROW grant, which is what makes this the load-bearing check of the file.
+#
+# ─── Verbs ──────────────────────────────────────────────────────────────────
+#
+#   --ensure               postgresql is installed and running on this host
+#   --create <slug>        role + database for <slug> (password on STDIN)
+#   --set-password <slug>  rotate that role's password (password on STDIN)
+#   --grant-backup <slug>  make the backup agent's role a member of the owner
+#   --drop <slug>          terminate backends, drop database, drop role
+#   --dump <slug>          `pg_dump -Fc` of that database to STDOUT
+#   --restore <slug>       `pg_restore --clean --if-exists` from a dump on STDIN
+#   --status <slug>        JSON: server reachable + does the database exist
+#
+# `--ensure` and `--status` also report the cluster's `listen_addresses`
+# (§3.19). Reported, never changed: see pg_listen_addresses below.
+#
+# Names are derived, never accepted: the role and the database are both
+# `fdb_<slug with '-' turned into '_'>`. The slug itself must match the SAME
+# regexp a project name does (^[a-z][a-z0-9-]{0,28}$), so there is no way to
+# name a role `postgres`, a database `template1`, or anything with a quote in
+# it. Every other input is refused before the first psql call.
+#
+# ─── Secrets ────────────────────────────────────────────────────────────────
+#
+# The password arrives ONLY on stdin — never in argv, which every user of the
+# host can read through `ps` and which sudo copies into the journal (the same
+# rule fd-run-build and fd-backup-config follow).
+#
+# Inside, it never gets concatenated into SQL either. It is handed to psql as
+# a psql VARIABLE (`\set pw …`) and interpolated with `:'pw'`, which is psql's
+# own quote-as-an-SQL-literal form. String concatenation would put the caller
+# in charge of escaping; `:'pw'` puts psql in charge of it.
+#
+# Because psql's meta-command arguments have their own syntax (backquotes run
+# a shell command, `:name` interpolates another variable, quotes and
+# backslashes escape), the accepted password alphabet is narrower than
+# "printable ASCII": see PASSWORD_RE below. The panel generates 48 hex
+# characters, which fits with room to spare.
+#
+# Honest caveat about the SQL script (review M3): bash implements a here-doc by
+# writing it to a temp file (0600, in $TMPDIR) and handing psql that file
+# descriptor, so the password does briefly exist on disk — unlinked as soon as
+# the redirection is set up, and never visible to another user. What the helper
+# genuinely never does is write a file OF ITS OWN, and `--dump` in particular
+# streams (see its own note below). Avoiding even the here-doc would mean
+# feeding psql through a pipe from a bash string, which trades a 0600 temp file
+# for the same bytes in a process's memory and a lost exit code — not a win.
+#
+# ─── Установка пакета из-под песочницы панели (QA F-17) ─────────────────────
+#
+# --ensure — единственный глагол, которому нужен apt, и единственный, который
+# умеет выйти из mount-namespace вызывающего. Причина: на хосте, где панель и
+# цель — одна машина, хелпер зовётся из юнита `frostdeploy.service` с
+# `ProtectSystem=strict`. `sudo` меняет uid, а не монтирование, поэтому root
+# внутри этого namespace видит ВСЮ иерархию read-only, кроме `ReadWritePaths`,
+# и `apt-get update` не может записать даже собственный кэш. Расширять
+# `ReadWritePaths` панели путями apt нельзя: это навсегда ослабляет песочницу
+# всего веб-процесса ради одной редкой операции. См. --ensure ниже.
+#
+# Output: ONE line of JSON on stdout for every verb except --dump, whose
+# stdout IS the dump (custom format, binary) and must stay uncontaminated.
+# Human-readable messages always go to stderr.
+#
+set -euo pipefail
+
+# ─── Локаль: C, и это не косметика (BKP-F6, живой прогон 2026-08-16) ────────
+#
+# Диапазоны в bash-регексах ([[ =~ ]]) сравниваются по ПОРЯДКУ СОРТИРОВКИ
+# текущей локали, а не по кодам символов: под en_US.UTF-8 (дефолт Debian) в
+# `[!-~]` не попадают ни буквы, ни цифры. Хелпер, который валидирует БАЙТЫ
+# имён и паролей, обязан пинить локаль — иначе строгость проверок это лотерея
+# конкретного хоста.
+export LC_ALL=C
+
+# FD_DB_SANDBOX: test-only override, same convention as FD_RESTORE_SANDBOX in
+# fd-restore-apply and FD_BACKUP_CONFIG_DIR in fd-backup-config. When it is set
+# the helper REFUSES to run as root (so a real root invocation can never be
+# redirected), talks to psql/pg_dump/pg_isready DIRECTLY instead of through
+# `runuser -u postgres`, and never touches systemctl. sudo clears the
+# environment before running this file, so it cannot arrive from the panel.
+#
+# apt is the one exception, and a deliberate one (QA F-17): the install path is
+# the part of --ensure that broke on a live host, so the sandbox has to be able
+# to walk it. It stays safe because `sandbox_only` REFUSES to execute any
+# apt-get/systemd-run that does not live under ${FD_DB_SANDBOX} — a test that
+# forgets its stub gets a hard error, never the host's real package manager.
+# The directories whose writability decides whether the escape is needed are
+# likewise taken from under ${FD_DB_SANDBOX}.
+SANDBOX=false
+[[ -n "${FD_DB_SANDBOX:-}" ]] && SANDBOX=true
+
+# Set as soon as the verb is known: --dump owns stdout (binary dump), so no
+# JSON — not even an error object — may be printed there.
+JSON_STDOUT=true
+
+# ─── Отказ, с которым можно ЧТО-ТО СДЕЛАТЬ (§3.32) ──────────────────────────
+#
+# Большинство отказов хелпера — «так нельзя»: кривой слаг, пароль с обратной
+# кавычкой, второй глагол в argv. Владельцу от них нужен только текст.
+#
+# Но два отказа --ensure другие: сделать можно, просто не отсюда. Панель сидит
+# в закалённом mount-namespace и apt в нём не работает — а тот же хелпер,
+# запущенный по SSH, отработает. Такой отказ обязан нести МАШИНОЧИТАЕМЫЕ код и
+# команду: без них панель может лишь напечатать абзац в тост, из которого
+# владелец будет выковыривать команду выделением мышью. С ними — кнопка
+# «скопировать» (`DIE_CODE` едет в `error.code` панели, `DIE_COMMAND` — в
+# `error.details.command`).
+DIE_CODE=""
+DIE_COMMAND=""
+
+die() {
+  echo "fd-db: $1" >&2
+  if [[ "${JSON_STDOUT}" == "true" ]]; then
+    local extra=""
+    [[ -n "${DIE_CODE}" ]] && extra+=",\"code\":$(json_str "${DIE_CODE}")"
+    [[ -n "${DIE_COMMAND}" ]] && extra+=",\"command\":$(json_str "${DIE_COMMAND}")"
+    printf '{"ok":false,"error":%s%s}\n' "$(json_str "$1")" "${extra}"
+  fi
+  exit 1
+}
+
+die_actionable() { # <code> <command> <message>
+  DIE_CODE="$1"
+  DIE_COMMAND="$2"
+  die "$3"
+}
+
+# shellcheck disable=SC1003  # '\' — это ОДИН литеральный обратный слэш как
+# ветка case, а не попытка заэкранировать кавычку: экранируем его для JSON.
+json_str() {
+  local s="$1" out='"' i c
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "${c}" in
+      '"') out+='\"' ;;
+      '\') out+='\\' ;;
+      $'\n') out+='\n' ;;
+      $'\t') out+='\t' ;;
+      *) out+="${c}" ;;
+    esac
+  done
+  printf '%s"' "${out}"
+}
+
+if [[ "${SANDBOX}" == "true" ]]; then
+  [[ ${EUID} -ne 0 ]] || die "FD_DB_SANDBOX is a test-only override and must not be used as root"
+else
+  [[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+fi
+
+# ─── Рабочий каталог: корень (QA F-17, косметика) ───────────────────────────
+#
+# Хелпер наследует cwd вызывающего — у панели через sudo это её WorkingDirectory,
+# у оператора нередко /root. `runuser -u postgres` из такого каталога печатает
+#
+#   could not change directory to "/root": Permission denied
+#
+# ПЕРЕД JSON-ответом: postgres не имеет права войти в чужой домашний каталог.
+# Вреда нет, но панель показывает владельцу последние строки stderr, и эта
+# строка ехала туда как часть сообщения об ошибке. Хелпер не использует ни
+# одного относительного пути (временные файлы — через TMPDIR), поэтому корень
+# безопасен и одинаково доступен любому пользователю, включая postgres.
+cd / || die "cannot change directory to /"
+
+# ─── Constants ──────────────────────────────────────────────────────────────
+
+# The SAME slug rule projects use (packages/shared/src/validators/project.ts):
+# a project's name is already a unix user name, a directory component and a
+# hostname label, and this makes it a Postgres identifier too.
+SLUG_RE='^[a-z][a-z0-9-]{0,28}$'
+# Prefix so a managed database can never collide with (or be mistaken for) a
+# database somebody put on this host by hand.
+NAME_PREFIX="fdb_"
+# ─── Роль бэкап-агента (§6.23, BKP-F24) ─────────────────────────────────────
+#
+# Имя обязано СОВПАДАТЬ с unix-юзером агента (`BACKUP_USER` в
+# harden-host.sh) — на этом стоит peer-аутентификация: `pg_hba.conf` Debian
+# содержит `local all all peer`, и Postgres пускает по локальному сокету
+# того, чьё имя ОС совпадает с именем роли. Пароля у роли нет вовсе, и это
+# не упущение: пароль пришлось бы где-то хранить и ротировать.
+#
+# Почему не sudo, как было раньше: юнит `fd-backup@.service` держит
+# `NoNewPrivileges=yes`, а `sudo` — setuid, и под этим флагом ядро повышения
+# привилегий не даёт. Грант `fd-db --dump *` был недостижим по устройству и
+# три недели молча ронял дампы всех управляемых баз (BKP-F24).
+#
+# Синхронность имён закреплена тестом (backup-provisioning-wiring.test.ts):
+# разъедутся — агент будет ходить в Postgres под именем, которого там нет.
+BACKUP_ROLE="fd-backup"
+# Password alphabet: no quote, no backslash, no backquote, no colon, no
+# dollar, no space — see the header for why psql meta-command syntax makes
+# those load-bearing rather than fussy. '/' is out too (review M2): the same
+# value goes into `postgres://user:PASSWORD@host/db`, where a slash ends the
+# authority section, so leaving it in would have made "safe in a URL without
+# any escaping rule" a claim this alphabet did not actually support.
+PASSWORD_RE='^[A-Za-z0-9._~+=-]+$'
+PASSWORD_MIN=8
+PASSWORD_MAX=256
+
+# ─── Arguments ──────────────────────────────────────────────────────────────
+#
+# Exactly one verb, exactly the argument count that verb takes, nothing else —
+# and for the five verbs that take a slug, the slug must be NON-EMPTY and match
+# SLUG_RE. Both halves are what make the narrow `fd-db --dump *` grant safe:
+# fnmatch's `*` spans a space (`--dump ok --drop victim`) AND matches the empty
+# string (`--dump ''`, review I1), so sudo lets both through and only this
+# block stops them.
+
+[[ $# -ge 1 ]] || die "usage: fd-db --ensure | --create|--set-password|--drop|--dump|--status <slug>"
+
+VERB="$1"
+shift
+[[ "${VERB}" == "--dump" ]] && JSON_STDOUT=false
+
+case "${VERB}" in
+  --ensure)
+    [[ $# -eq 0 ]] || die "--ensure takes no arguments (got: $*)"
+    SLUG=""
+    ;;
+  --create | --set-password | --drop | --dump | --restore | --status | --grant-backup)
+    [[ $# -eq 1 ]] || die "${VERB} takes exactly one slug (got ${#} arguments)"
+    SLUG="$1"
+    ;;
+  *) die "unknown verb '${VERB}'" ;;
+esac
+
+NAME=""
+if [[ "${VERB}" != "--ensure" ]]; then
+  # Unconditional, NOT `if [[ -n $SLUG ]]`: the empty string is precisely the
+  # input that used to sail through to pg_dump with an empty database name.
+  [[ -n "${SLUG}" ]] || die "${VERB} needs a non-empty slug"
+  [[ "${SLUG}" =~ ${SLUG_RE} ]] \
+    || die "refusing slug '${SLUG}' (expected ${SLUG_RE})"
+  # '-' is legal in a project name and illegal in an unquoted Postgres
+  # identifier; mapping it to '_' keeps every generated name a bare
+  # identifier, so nothing downstream has to quote anything.
+  NAME="${NAME_PREFIX}${SLUG//-/_}"
+fi
+
+# ─── Talking to Postgres ────────────────────────────────────────────────────
+#
+# Everything runs as the `postgres` OS user, which owns the local socket and
+# is a superuser there — no password, no TCP, no credentials to store. In the
+# sandbox there is no such user (and no root), so the stubs are called direct.
+# Is a postgresql SERVER present on this host, as opposed to just the psql
+# client? Three independent signs, any one of which is enough — Debian's
+# postgresql-common ships the two cluster tools, and the server package(s)
+# create the versioned directory. Deliberately not `dpkg -l postgresql`: the
+# host may carry postgresql-15 without the metapackage.
+have_pg_server() {
+  command -v pg_ctlcluster >/dev/null 2>&1 \
+    || command -v pg_lsclusters >/dev/null 2>&1 \
+    || [[ -d /usr/lib/postgresql ]]
+}
+
+run_pg() {
+  if [[ "${SANDBOX}" == "true" ]]; then
+    "$@"
+  else
+    command -v runuser >/dev/null 2>&1 \
+      || die "runuser not found — cannot drop privileges to the postgres user"
+    runuser -u postgres -- "$@"
+  fi
+}
+
+# psql with a script on STDIN. -X ignores ~/.psqlrc (a file this helper does
+# not control), ON_ERROR_STOP turns the first failed statement into a non-zero
+# exit instead of a partially applied change reported as success.
+#
+# Its stdout is discarded on purpose: THIS helper's stdout is a JSON contract
+# the panel parses, and psql's incidental chatter (a `\gset` echo, a row count
+# from a stub) landing in front of it would make the answer unparseable.
+# Diagnostics stay on stderr, where the caller already reads them.
+psql_script() { # SQL (with psql meta-commands) on stdin
+  run_pg psql -X -q -v ON_ERROR_STOP=1 -d postgres -f - >/dev/null
+}
+
+psql_query() { # SQL on stdin -> one unaligned, untitled value on stdout
+  run_pg psql -X -q -tA -v ON_ERROR_STOP=1 -d postgres -f -
+}
+
+# ─── listen_addresses: спрашиваем, докладываем, НЕ чиним (§3.19) ─────────────
+#
+# Панель выдаёт проекту `DATABASE_URL` на `127.0.0.1` и на свежем Debian это
+# правда: `listen_addresses = localhost` — умолчание пакета, ровно тот случай,
+# на который рассчитан весь дизайн («база для сайта, который делит с ней хост»).
+# На сервере, где PostgreSQL стоял ДО Freim Deploy, конфиг чужой и может быть
+# `*` — тогда управляемая база доступна снаружи, а владелец об этом не узнает
+# ниоткуда: панель напишет «Готова» и покажет loopback-строку подключения.
+#
+# Почему хелпер только докладывает: `listen_addresses` — глобальная настройка
+# КЛАСТЕРА, а не нашей базы. За ней могут стоять чужие базы того же кластера и
+# чужой pg_hba.conf; правка требует рестарта, то есть обрыва их соединений.
+# Молча менять чужой конфиг на чужом сервере — ровно тот класс действий, ради
+# отсутствия которого хелперы вообще валидирующие. Решение (и предупреждение
+# владельцу) принимает панель.
+#
+# Пустая строка = «сервер не ответил»; выдумывать безопасное значение нельзя,
+# иначе отсутствие ответа читалось бы как доказательство loopback'а.
+pg_listen_addresses() {
+  local value
+  value="$(run_pg psql -X -tA -c 'SHOW listen_addresses' </dev/null 2>/dev/null | head -n 1 || true)"
+  printf '%s' "${value}" | tr -d '[:space:]'
+}
+
+# Заводит роль бэкап-агента (если её ещё нет) и делает её членом роли-
+# владельца базы ${NAME}. Идемпотентно: повторный GRANT — не ошибка.
+#
+# Членство, а не отдельные GRANT'ы на таблицы: pg_dump обязан видеть ВСЁ
+# содержимое, включая объекты, созданные приложением уже после бэкапа, а
+# перечислять права на каждую будущую таблицу нечем. Членство при этом не
+# даёт ничего сверх содержимого этой базы: роль заводится
+# NOSUPERUSER/NOCREATEDB/NOCREATEROLE, то есть создать базу, сменить кому-то
+# пароль или удалить чужое она не может.
+#
+# INHERIT (умолчание, здесь выписано явно) — несущее: без него привилегии
+# владельца достались бы только после `SET ROLE`, которого pg_dump сам не
+# делает, и дамп молча вышел бы неполным.
+grant_backup_role() {
+  psql_script <<EOF
+\\set backuprole ${BACKUP_ROLE}
+\\set rolename ${NAME}
+SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'backuprole') AS need_backup_role \\gset
+\\if :need_backup_role
+CREATE ROLE :"backuprole" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+\\endif
+GRANT :"rolename" TO :"backuprole";
+EOF
+}
+
+# ─── apt и mount-namespace панели (QA F-17, живой прогон 2026-08-29) ────────
+#
+# Один и тот же хелпер живёт в двух топологиях:
+#
+#   * УДАЛЁННЫЙ сервер — панель заходит по SSH, sshd запускает sudo вне всякой
+#     песочницы, apt работает как в обычном root-шелле. Этот путь обязан
+#     остаться байт в байт прежним: он и есть основной, и он не ломался;
+#   * СВОЙ хост — панель и сайты на одной машине (обычная маленькая
+#     инсталляция). Хелпер зовётся из `frostdeploy.service`, у которого
+#     `ProtectSystem=strict`; sudo меняет uid, а не монтирование, поэтому
+#     root видит всю иерархию read-only, кроме `ReadWritePaths` панели, и
+#     `apt-get update` падает на собственном кэше.
+#
+# Различаем не по «кто нас позвал» (этого хелпер знать не может и не должен),
+# а по прямому вопросу: МОЖЕТ ЛИ apt здесь писать. Под root'ом `test -w`
+# отвечает именно про флаги монтирования, а не про биты доступа, — то есть
+# это ровно тот вопрос, на котором сломался живой прогон. Плюс правило само
+# перестанет срабатывать, если однажды панели откроют эти пути легально.
+#
+# `/usr` в списке НЕ за компанию (§3.32б). Каталоги состояния apt живут в
+# `/var`, а установка пакета пишет в `/usr` — и это РАЗНЫЕ монтирования.
+# `ProtectSystem=full` (в отличие от `strict`) оставляет `/var` записываемым и
+# закрывает только `/usr`, `/boot` и `/etc`: проверка по трём каталогам `/var`
+# такой хост считала здоровым, apt честно доходил до распаковки и падал уже
+# внутри — а отказ ловился постфактум, классификацией его вывода. Решение
+# принимается ДО попытки ровно потому, что попытка может остановиться на
+# середине dpkg-транзакции.
+APT_STATE_DIRS=(/var/cache/apt /var/lib/apt/lists /var/lib/dpkg /usr)
+if [[ "${SANDBOX}" == "true" ]]; then
+  APT_STATE_DIRS=(
+    "${FD_DB_SANDBOX%/}/var/cache/apt"
+    "${FD_DB_SANDBOX%/}/var/lib/apt/lists"
+    "${FD_DB_SANDBOX%/}/var/lib/dpkg"
+    "${FD_DB_SANDBOX%/}/usr"
+  )
+fi
+
+# Песочница не имеет права выполнить НАСТОЯЩИЙ apt-get или systemd-run: тест,
+# забывший подсунуть заглушку, обязан получить отказ, а не пакетный менеджер
+# машины разработчика.
+sandbox_only() { # <resolved path>
+  case "$1" in
+    "${FD_DB_SANDBOX%/}"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+apt_state_writable() {
+  local d
+  for d in "${APT_STATE_DIRS[@]}"; do
+    [[ -d "${d}" && -w "${d}" ]] || return 1
+  done
+  return 0
+}
+
+# ─── Два разных отказа, две разных подсказки (§3.32) ────────────────────────
+#
+# Раньше здесь была ОДНА строка на оба случая — «действие владельца одно и то
+# же». Действие похоже, но состояние хоста разное, и вторая строка говорит о
+# том, чего первая не говорит:
+#
+#   * MECHANISM — apt писать не может, и выйти из namespace нечем (нет
+#     systemd-run, нет живого D-Bus, контейнер без systemd). apt НЕ ЗАПУСКАЛСЯ
+#     вовсе: ничего не начато, ничего не оборвано. Всё, что нужно, — тот же
+#     хелпер, но из обычного root-шелла.
+#   * READ-ONLY — предварительная проверка записываемости прошла (или уже
+#     сработал транзиентный юнит), а apt ВСЁ РАВНО уткнулся в read-only.
+#     Значит read-only оказался путь, которого нет в списке проверки, и
+#     установка могла остановиться на середине. Владельцу надо не просто
+#     повторить по SSH, а посмотреть, ЧТО именно смонтировано только для
+#     чтения, — иначе он получит тот же отказ и там.
+#
+# Обе строки — единственное, что панель покажет владельцу, поэтому они
+# по-русски и содержат готовую команду (её же панель даёт скопировать в один
+# клик, см. die_actionable выше).
+MANUAL_ENSURE_CMD="sudo ${0} --ensure"
+HINT_NO_MECHANISM="панель не может ставить пакеты со своего хоста: её юнит закалён ProtectSystem=strict, apt внутри этого mount-namespace пишет в файловую систему только для чтения, а выйти из namespace нечем — на этом хосте недоступен транзиентный юнит (нет systemd-run или не отвечает systemd/D-Bus). Пакет не устанавливался: ничего не начато и не оборвано. Зайдите на сервер по SSH и выполните: ${MANUAL_ENSURE_CMD} — после этого повторите создание базы в панели."
+HINT_APT_READ_ONLY="apt уткнулся в файловую систему, смонтированную только для чтения, хотя проверка записываемости перед запуском прошла — значит read-only оказался путь вне этой проверки, и установка могла оборваться на середине. Зайдите на сервер по SSH, выполните ${MANUAL_ENSURE_CMD} и, если отказ повторится, посмотрите вывод apt и вывод findmnt: что-то смонтировано ro."
+
+TRUE_BIN=/bin/true
+[[ -x "${TRUE_BIN}" ]] || TRUE_BIN=/usr/bin/true
+
+# Транзиентный юнит (`systemd-run`) — штатный способ выйти из песочницы
+# вызывающего: PID 1 запускает команду В СВОЁМ namespace и в СВОЁМ cgroup.
+# Второе важно не меньше первого: `nsenter --mount` (приём fd-create-user, где
+# нужна одна запись в базу пользователей) оставил бы dpkg в cgroup панели, и
+# перезапуск панели посреди установки оборвал бы его на полуслове — а это уже
+# сломанная база пакетов на чужом сервере, а не неудавшаяся кнопка.
+#
+# Наличие бинарника ещё не механизм: нужен живой systemd и D-Bus. Поэтому
+# проверяем ПРОБНЫМ запуском с теми же флагами — и «не смогли» отвечаем
+# внятным текстом, а не выводом apt.
+systemd_run_bin() {
+  local run
+  run="$(command -v systemd-run 2>/dev/null || true)"
+  [[ -n "${run}" ]] || return 1
+  if [[ "${SANDBOX}" == "true" ]]; then
+    sandbox_only "${run}" || return 1
+  fi
+  "${run}" --pipe --wait --collect --quiet -- "${TRUE_BIN}" >/dev/null 2>&1 || return 1
+  printf '%s' "${run}"
+}
+
+APT_BIN=""
+APT_LOG=""
+NS_PREFIX=()
+
+# Вывод apt уезжает в файл, а не в stderr хелпера: на успехе он никому не
+# нужен, а на отказе панель показывает владельцу ПОСЛЕДНИЕ строки stderr —
+# и раньше туда попадали два `W: … RemoveCaches` вместо объяснения.
+apt_step() { # <человеческое имя шага> <аргументы apt-get…>
+  local what="$1" rc=0 tail_line=""
+  shift
+  APT_LOG="$(mktemp "${TMPDIR:-/tmp}/fd-db-apt.XXXXXX")"
+  # `${a[@]+"${a[@]}"}` — пустой массив под `set -u` на bash < 4.4 иначе фатален.
+  ${NS_PREFIX[@]+"${NS_PREFIX[@]}"} "${APT_BIN}" "$@" >"${APT_LOG}" 2>&1 || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    if grep -qi 'read-only file system' "${APT_LOG}"; then
+      rm -f "${APT_LOG}"
+      APT_LOG=""
+      die_actionable "ENSURE_APT_READ_ONLY" "${MANUAL_ENSURE_CMD}" "${HINT_APT_READ_ONLY}"
+    fi
+    cat "${APT_LOG}" >&2 || true
+    tail_line="$(grep -v '^[[:space:]]*$' "${APT_LOG}" | tail -n 1 || true)"
+    rm -f "${APT_LOG}"
+    APT_LOG=""
+    die "${what} failed${tail_line:+: ${tail_line}}"
+  fi
+  rm -f "${APT_LOG}"
+  APT_LOG=""
+}
+
+# ─── Password from stdin ────────────────────────────────────────────────────
+#
+# Fills the global PASSWORD instead of printing it, and is therefore called as
+# a plain statement, NEVER as `PASSWORD="$(read_password)"` (review M1): inside
+# a command substitution, `die`'s JSON error object goes into the captured
+# string rather than to the caller's stdout, so a rejected password produced
+# exit 1 with an EMPTY stdout — the panel's parser saw nothing to explain the
+# failure with. A function that both validates and reports has no business
+# running in a subshell.
+PASSWORD=""
+read_password() {
+  local pw
+  # `read -r` without a trailing newline still fills the variable; the `||`
+  # keeps that case a success rather than a `set -e` abort.
+  IFS= read -r pw || true
+  pw="${pw%$'\r'}"
+  [[ -n "${pw}" ]] || die "${VERB} expects the password on stdin (got nothing)"
+  [[ ${#pw} -ge ${PASSWORD_MIN} ]] || die "password is shorter than ${PASSWORD_MIN} characters"
+  [[ ${#pw} -le ${PASSWORD_MAX} ]] || die "password is longer than ${PASSWORD_MAX} characters"
+  [[ "${pw}" =~ ${PASSWORD_RE} ]] \
+    || die "password contains a character this helper refuses to pass to psql (allowed: A-Z a-z 0-9 . _ ~ + = -)"
+  PASSWORD="${pw}"
+}
+
+# ─── Verbs ──────────────────────────────────────────────────────────────────
+
+case "${VERB}" in
+
+  # ─── --ensure ─────────────────────────────────────────────────────────────
+  #
+  # Install postgresql only if psql is genuinely absent, then enable and start
+  # it. `systemctl enable` and `systemctl start` are TWO calls, never
+  # `enable --now`: inside this helper we are already root and sudo is not
+  # involved, but the split is the platform's convention (docs/map/security.md
+  # invariant 1 — sudo's fnmatch() over a joined argv does not match the
+  # combined form, and `backup-provision.ts` was bitten by exactly that), and
+  # a helper that models it differently is a helper somebody will copy wrong.
+  --ensure)
+    INSTALLED=false
+    NEED_INSTALL=false
+    if [[ "${SANDBOX}" == "true" ]]; then
+      # В песочнице «сервера нет» = нет ЗАГЛУШКИ psql под FD_DB_SANDBOX; путь
+      # установки при этом проходится настоящий (QA F-17), просто по
+      # заглушкам. Настоящий psql с машины разработчика тут не считается: он
+      # сделал бы результат теста зависимым от того, что стоит на хосте.
+      PSQL_BIN="$(command -v psql 2>/dev/null || true)"
+      if [[ -z "${PSQL_BIN}" ]] || ! sandbox_only "${PSQL_BIN}"; then NEED_INSTALL=true; fi
+    # The SERVER, not just the client (review M5). `psql` alone ships in
+    # postgresql-client, which any number of things pull in (an ORM's CLI,
+    # another platform's agent, a human debugging a remote database) — and on
+    # such a host the old check said "already installed" and every --create
+    # afterwards failed against a socket that does not exist. Debian's server
+    # package is what puts pg_ctlcluster/pg_lsclusters and /usr/lib/postgresql
+    # on the box.
+    elif ! command -v psql >/dev/null 2>&1 || ! have_pg_server; then
+      NEED_INSTALL=true
+    fi
+
+    if [[ "${NEED_INSTALL}" == "true" ]]; then
+      echo "fd-db: postgresql server not found — installing" >&2
+      APT_BIN="$(command -v apt-get 2>/dev/null || true)"
+      [[ -n "${APT_BIN}" ]] \
+        || die "apt-get не найден — поставьте PostgreSQL на этом сервере вручную"
+      if [[ "${SANDBOX}" == "true" ]]; then
+        sandbox_only "${APT_BIN}" || die "sandbox: refusing to run the real apt-get (${APT_BIN})"
+      fi
+      # Выход из mount-namespace — ТОЛЬКО здесь и только на время установки.
+      # Ни --create, ни --drop, ни --dump, ни --set-password, ни --status его
+      # не получают: им нужен локальный сокет postgres, а не запись в /var.
+      NS_PREFIX=()
+      if ! apt_state_writable; then
+        SYSTEMD_RUN="$(systemd_run_bin)" \
+          || die_actionable "ENSURE_NO_TRANSIENT_UNIT" "${MANUAL_ENSURE_CMD}" "${HINT_NO_MECHANISM}"
+        NS_PREFIX=(
+          "${SYSTEMD_RUN}" --pipe --wait --collect --quiet
+          --setenv=DEBIAN_FRONTEND=noninteractive --
+        )
+        echo "fd-db: apt не может писать в этом namespace — установка идёт транзиентным юнитом" >&2
+      fi
+      export DEBIAN_FRONTEND=noninteractive
+      apt_step "apt-get update" update -qq
+      apt_step "apt-get install postgresql" install -y --no-install-recommends postgresql
+      INSTALLED=true
+    fi
+
+    if [[ "${SANDBOX}" != "true" ]]; then
+      systemctl enable postgresql >/dev/null 2>&1 \
+        || die "systemctl enable postgresql failed"
+      systemctl start postgresql >/dev/null 2>&1 \
+        || die "systemctl start postgresql failed"
+    fi
+    # </dev/null: this probe does not read stdin, and inheriting a terminal (an
+    # operator running the helper by hand) would just hang.
+    version="$(run_pg psql -X -tA -c 'SHOW server_version' </dev/null 2>/dev/null | head -n 1 || true)"
+    version="$(printf '%s' "${version}" | tr -d '[:space:]')"
+    # An empty version means the server did not answer — systemd reported the
+    # unit started, but the cluster is not accepting connections (a failed
+    # initdb, a cluster left `down` by a previous install, a port conflict).
+    # Reporting ok:true with an empty version (review M4) made the panel write
+    # `ready` and hand the owner a DATABASE_URL for a database that was never
+    # created — the failure surfaced later, as a broken site.
+    [[ -n "${version}" ]] \
+      || die "postgresql is installed and the unit was started, but the server does not answer on its local socket (проверь: systemctl status postgresql, pg_lsclusters)"
+    printf '{"ok":true,"engine":"postgres","installed":%s,"version":%s,"listen_addresses":%s}\n' \
+      "${INSTALLED}" "$(json_str "${version}")" "$(json_str "$(pg_listen_addresses)")"
+    ;;
+
+  # ─── --create ─────────────────────────────────────────────────────────────
+  #
+  # Idempotent by construction: an existing role has its password reset to the
+  # one just supplied (the panel stores it, so "the stored password opens the
+  # database" has to stay true after a retry), an existing database is left
+  # alone. `\if`/`\gset` rather than a DO block, because psql does NOT
+  # interpolate variables inside a dollar-quoted body — the password would
+  # have to be pasted into the SQL text, which is the one thing this helper
+  # must never do.
+  --create)
+    read_password
+    psql_script <<EOF || die "creating role/database ${NAME} failed"
+\\set rolename ${NAME}
+\\set dbname ${NAME}
+\\set pw ${PASSWORD}
+SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'rolename') AS need_role \\gset
+\\if :need_role
+CREATE ROLE :"rolename" LOGIN PASSWORD :'pw';
+\\else
+ALTER ROLE :"rolename" WITH LOGIN PASSWORD :'pw';
+\\endif
+SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'dbname') AS need_db \\gset
+\\if :need_db
+CREATE DATABASE :"dbname" OWNER :"rolename";
+\\endif
+EOF
+    grant_backup_role || die "granting ${NAME} to ${BACKUP_ROLE} failed"
+    printf '{"ok":true,"engine":"postgres","name":%s,"user":%s}\n' \
+      "$(json_str "${NAME}")" "$(json_str "${NAME}")"
+    ;;
+
+  # ─── --grant-backup ───────────────────────────────────────────────────────
+  #
+  # Отдельным глаголом ради баз, заведённых ДО §6.23: `--create` делает то же
+  # самое сам, но повторно его не позвать — он требует пароль, а менять
+  # рабочий пароль ради гранта нельзя. Идемпотентен.
+  --grant-backup)
+    grant_backup_role || die "granting ${NAME} to ${BACKUP_ROLE} failed"
+    printf '{"ok":true,"engine":"postgres","name":%s,"role":%s}\n' \
+      "$(json_str "${NAME}")" "$(json_str "${BACKUP_ROLE}")"
+    ;;
+
+  # ─── --set-password ───────────────────────────────────────────────────────
+  --set-password)
+    read_password
+    psql_script <<EOF || die "rotating the password of ${NAME} failed"
+\\set rolename ${NAME}
+\\set pw ${PASSWORD}
+ALTER ROLE :"rolename" WITH LOGIN PASSWORD :'pw';
+EOF
+    printf '{"ok":true,"engine":"postgres","name":%s}\n' "$(json_str "${NAME}")"
+    ;;
+
+  # ─── --drop ───────────────────────────────────────────────────────────────
+  #
+  # Three steps, in this order, and the FIRST one is the one that makes this
+  # work on a live host (review I4):
+  #
+  #   1. ALLOW_CONNECTIONS false — shut the door. Terminating backends alone
+  #      loses a race every real site would win: a connection pool (pg, Prisma,
+  #      SQLAlchemy) reconnects within milliseconds of being killed, so DROP
+  #      DATABASE found a fresh session and failed with "database is being
+  #      accessed by other users". Closing the door first means the reconnect
+  #      is refused instead of being another backend to kill.
+  #   2. terminate what is still connected;
+  #   3. drop the database, then the role.
+  #
+  # `WITH (FORCE)` (PG13+) would fold 1–3 into one statement, but it says
+  # "kill whatever is there" where the intent is "stop accepting anything new";
+  # the explicit form also keeps every statement inside the plain grammar this
+  # helper already uses.
+  #
+  # The whole database half is guarded by `\if`, so a half-made database (role
+  # created, database not — a --create that failed between the two) still gets
+  # cleaned up rather than dying on ALTER DATABASE of something absent.
+  --drop)
+    psql_script <<EOF || die "dropping ${NAME} failed"
+\\set rolename ${NAME}
+\\set dbname ${NAME}
+SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'dbname') AS have_db \\gset
+\\if :have_db
+ALTER DATABASE :"dbname" WITH ALLOW_CONNECTIONS false;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+ WHERE datname = :'dbname' AND pid <> pg_backend_pid();
+DROP DATABASE :"dbname";
+\\endif
+DROP ROLE IF EXISTS :"rolename";
+EOF
+    printf '{"ok":true,"engine":"postgres","name":%s,"dropped":true}\n' "$(json_str "${NAME}")"
+    ;;
+
+  # ─── --dump ───────────────────────────────────────────────────────────────
+  #
+  # Straight to stdout, never to a file: the caller is either the panel over
+  # SSH (streaming the dump to the operator's browser) or the backup agent
+  # (piping it into its staging tree). A temp file here would leave an
+  # unencrypted copy of a client's database on the host after every run.
+  --dump)
+    run_pg pg_dump -Fc -d "${NAME}" || die "pg_dump of ${NAME} failed"
+    ;;
+
+  # ─── --restore ────────────────────────────────────────────────────────────
+  #
+  # Седьмой глагол (§3.18): вливает `pg_dump -Fc`-архив, приехавший на STDIN,
+  # в УЖЕ СУЩЕСТВУЮЩУЮ управляемую базу.
+  #
+  # Почему глагол, а не «панель зовёт pg_restore»: иначе панели пришлось бы
+  # выдать право запускать `pg_restore` с произвольными аргументами — а это
+  # `-d postgres`, `--role`, `-h чужой-хост` и вообще всё, что умеет клиент
+  # PostgreSQL от имени суперпользователя. Здесь же снаружи приходит РОВНО
+  # слаг; всё остальное — имя базы, набор флагов, пользователь — выводится или
+  # прибито в коде, как у остальных шести глаголов.
+  #
+  # Архив на STDIN, а не файлом: путь к файлу пришлось бы валидировать (чей он,
+  # куда указывает симлинк, кто может его подменить между проверкой и чтением),
+  # а stdin приносит вызывающий и подменить его некому. Панель выкладывает
+  # дамп в свой staging и делает перенаправление СВОИМ, непривилегированным
+  # шеллом — хелпер про этот путь ничего не знает и знать не должен.
+  #
+  # Флаги ровно те, что в runbook 07: `--clean --if-exists`. Владельца роли не
+  # переопределяем (`ALTER TABLE … OWNER TO fdb_<slug>` внутри дампа отработает
+  # как есть — дамп снят ролью `fd-backup`, которая член роли-владельца, и
+  # восстановление идёт суперпользователем).
+  #
+  # Перед вливанием — терминация чужих сессий этой базы. `--clean` роняет
+  # объекты, а живой пул соединений держит на них блокировки; без этого шага
+  # первая же `DROP TABLE` встаёт в очередь за чужой транзакцией. Дверь при
+  # этом закрыть НЕЛЬЗЯ (в отличие от `--drop`): `datallowconn=false` не пустит
+  # и сам pg_restore. Поэтому честная граница: сессии сбрасываются один раз, а
+  # пул за время восстановления может вернуться — владельцу всё равно стоит
+  # остановить сайт (runbook 07).
+  --restore)
+    command -v pg_restore >/dev/null 2>&1 \
+      || die "pg_restore не найден — на этом сервере нет клиента PostgreSQL"
+    exists="$(psql_query <<EOF || true
+\\set dbname ${NAME}
+SELECT 1 FROM pg_database WHERE datname = :'dbname';
+EOF
+)"
+    [[ "$(printf '%s' "${exists}" | tr -d '[:space:]')" == "1" ]] \
+      || die "базы ${NAME} на этом сервере нет — сначала создайте её в панели, потом восстанавливайте"
+
+    psql_script <<EOF || die "terminating sessions of ${NAME} failed"
+\\set dbname ${NAME}
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+ WHERE datname = :'dbname' AND pid <> pg_backend_pid();
+EOF
+
+    # Вывод pg_restore уезжает в файл, а не в stderr хелпера, по той же
+    # причине, что у apt (QA F-17): панель показывает владельцу последние
+    # строки stderr, и туда должно попасть объяснение, а не сто строк
+    # «NOTICE: table does not exist, skipping».
+    RESTORE_LOG="$(mktemp "${TMPDIR:-/tmp}/fd-db-restore.XXXXXX")"
+    rc=0
+    run_pg pg_restore --clean --if-exists -d "${NAME}" >"${RESTORE_LOG}" 2>&1 || rc=$?
+    # `errors ignored on restore: N` — pg_restore говорит так, когда часть
+    # операторов не прошла, но он всё равно дошёл до конца. Это НЕ успех и не
+    # провал: часть данных на месте, часть нет. Панель обязана показать число,
+    # иначе «Восстановлено» скроет наполовину восстановленную базу.
+    ignored="$(grep -Eo 'errors ignored on restore: [0-9]+' "${RESTORE_LOG}" | grep -Eo '[0-9]+$' | tail -n 1 || true)"
+    [[ -n "${ignored}" ]] || ignored=0
+    if [[ ${rc} -ne 0 ]]; then
+      tail_line="$(grep -v '^[[:space:]]*$' "${RESTORE_LOG}" | tail -n 1 || true)"
+      rm -f "${RESTORE_LOG}"
+      die "pg_restore of ${NAME} failed${tail_line:+: ${tail_line}}"
+    fi
+    rm -f "${RESTORE_LOG}"
+    printf '{"ok":true,"engine":"postgres","name":%s,"restored":true,"ignoredErrors":%s}\n' \
+      "$(json_str "${NAME}")" "${ignored}"
+    ;;
+
+  # ─── --status ─────────────────────────────────────────────────────────────
+  --status)
+    ready=false
+    if run_pg pg_isready -q </dev/null >/dev/null 2>&1; then ready=true; fi
+    exists=false
+    listen=""
+    if [[ "${ready}" == "true" ]]; then
+      # §3.19: конфиг кластера мог смениться и ПОСЛЕ создания базы (сосед
+      # поставил свой Postgres, кто-то открыл кластер наружу под другую задачу),
+      # поэтому «Проверить на сервере» спрашивает это заново, а не помнит ответ
+      # `--ensure` из момента создания.
+      listen="$(pg_listen_addresses)"
+      found="$(psql_query <<EOF || true
+\\set dbname ${NAME}
+SELECT 1 FROM pg_database WHERE datname = :'dbname';
+EOF
+)"
+      [[ "$(printf '%s' "${found}" | tr -d '[:space:]')" == "1" ]] && exists=true
+    fi
+    printf '{"ok":true,"engine":"postgres","name":%s,"ready":%s,"exists":%s,"listen_addresses":%s}\n' \
+      "$(json_str "${NAME}")" "${ready}" "${exists}" "$(json_str "${listen}")"
+    ;;
+esac

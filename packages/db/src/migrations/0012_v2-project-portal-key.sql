@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `portal_api_key_hash` text;

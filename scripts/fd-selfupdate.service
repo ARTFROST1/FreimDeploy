@@ -1,0 +1,37 @@
+# ЖИВОЙ ФАЙЛ. scripts/dist/fd-selfupdate.service — симлинк сюда (build/assemble.sh
+# кладёт в тарбол scripts/dist/*, cp разыменовывает симлинк, копия одна).
+#
+# Самообновление панели (docs/superpowers/specs/2026-09-07-self-update-design.md).
+# Панель работает под frostdeploy с ProtectSystem=strict и не может ни
+# переписать /opt/frostdeploy, ни перезапустить себя (её юнит зовётся
+# `frostdeploy`, а sudoers даёт только валидирующие хелперы). Поэтому обновление
+# делает ЭТОТ юнит, а панель лишь просит systemd его запустить:
+#   sudo /usr/local/lib/frostdeploy/fd-systemctl start fd-selfupdate.service
+# Helper сам добавляет --no-block (security.md, инвариант 1).
+#
+# Три факта, которые нельзя «причесать»:
+#   1. User= нет — root намеренно: prepare-host.sh, юниты, symlink current.
+#      Ставится root'ом из harden-host.sh (секция 8b) МИМО fd-install-unit —
+#      тот по контракту отвергает root-юниты. Прецедент: fd-backup@.service.
+#   2. Без [Install] и без таймера: запуск только по требованию. Расписание —
+#      у панели (self-update-scheduler.ts), она видит очередь деплоев, юнит нет.
+#   3. Без @-инстанса и аргументов: версию выбирает CLI (`releases/latest`),
+#      панель не может ни выбрать её, ни откатить назад. Инстанс с номером дал
+#      бы скомпрометированной панели даунгрейд.
+#
+# Почему юнит, а не `sudo frostdeploy update` из панели: update перезапускает
+# frostdeploy.service, а дочерний процесс панели живёт в её cgroup и был бы
+# убит на середине собственной работы. Юнит живёт под PID 1 в своём cgroup.
+[Unit]
+Description=Freim Deploy panel self-update (frostdeploy update)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frostdeploy update
+# Полный харднинг + закачка браузера превью (до 15 мин) + healthcheck + prune.
+TimeoutStartSec=2700
+SyslogIdentifier=fd-selfupdate
+StandardOutput=journal
+StandardError=journal

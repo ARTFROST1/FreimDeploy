@@ -1,0 +1,751 @@
+---
+/**
+ * ============================================================================
+ *  STEPS — таймлайн «как мы работаем»: заполняющаяся линия прогресса + sticky-
+ *  панель, чья иллюстрация переключается вместе с активным шагом.
+ * ----------------------------------------------------------------------------
+ *  Портировано из Les-Mubles `StepsSection.astro` (:356-440, markup + CSS +
+ *  скролл-логика) — тот же приём, БЕЗ GSAP: прототип LM гнал заполнение линии
+ *  через `ScrollTrigger.create({ trigger, start:'top 72%', end:'bottom 42%',
+ *  onUpdate })`, здесь тот же эффект посчитан вручную из
+ *  `getBoundingClientRect()`. Чистая формула вынесена в
+ *  `src/lib/scroll-progress.ts` (`stepsProgress`/`activeStepIndex`, оба
+ *  покрыты тестом) — то же разделение, что у `scroll-to.ts`.
+ *
+ *  ПОРОГИ `startVh`/`spanVh` — пропсы (не хардкод), можно подстроить под
+ *  секцию с более длинным/коротким списком шагов без правки скрипта.
+ *
+ *  АКТИВНЫЙ ШАГ / ИЛЛЮСТРАЦИЯ. `setActive(i)` переключает `.step.is-active`,
+ *  `.sv-frame.is-show` и подпись `sv-cap` — читает `textContent` уже
+ *  отрендеренного `<h3>` активного шага (один источник правды, без
+ *  дублирования текста в JS). Каждый шаг — `<button>`, кликабелен независимо
+ *  от скролл-прогресса (клавиатура работает сама по себе, это нативная
+ *  кнопка).
+ *
+ *  SPA-safe: module-scope `cleanup` снимает `scroll`/`resize`-листенеры на
+ *  `astro:before-swap` (канон стартера — `docs/recipes/animations-motion.md
+ *  §2`), переинициализация — на
+ *  `astro:page-load`. Секция мультиинстанс-safe: каждый корень
+ *  `[data-steps]` на странице получает свой набор листенеров и не путает
+ *  чужие узлы.
+ *
+ *  REDUCED MOTION / NO-JS. `prefers-reduced-motion: reduce` — скролл-
+ *  листенер не вешается вовсе, линия становится `transform: none`
+ *  (полностью заполнена, статично), ВСЕ шаги получают `.is-active`
+ *  (полная непрозрачность), иллюстрация остаётся первой. Без JS вовсе
+ *  (краулер) — то же видно из голой разметки: первый `<button>` и первый
+ *  `.sv-frame` уже помечены активными в шаблоне, линия по умолчанию
+ *  невидима (`.steps-line b { transform: scaleY(0) }` ниже).
+ *
+ *  ИЛЛЮСТРАЦИИ — плейсхолдеры. Каждый шаг рисуется в `.ph.ph-slot`
+ *  (`src/styles/global.css` — см. doc-comment там, класс уже несёт фон и
+ *  размер иконки). Пропс `icon` — id символа из `SilhouetteSprite.astro`
+ *  (появился в этой же ветке, W2-H): подключите `<SilhouetteSprite />` один
+ *  раз на страницу выше секций, использующих силуэты. Готовое фото/
+ *  иллюстрация — пропс `image` (ключ реестра или `ImageMetadata`), рендерится
+ *  через `ContentImage` и перекрывает силуэт для конкретного шага.
+ *
+ *  КОНТЕНТ. `steps` — пропс с локальным демо-массивом по умолчанию (как
+ *  `images` у секций-тизеров), НЕ отдельная content-коллекция:
+ *  заводить `steps.json`/схему — вне периметра этой задачи (тот же выбор,
+ *  что `askTitle`/`askText` в `FAQSection.astro` — см. doc-comment там).
+ *  `eyebrow`/`title` — плюс пропсы, тоже без CMS-обвязки: в
+ *  `sectionTextsSchema` нет поля под этот блок, добавлять его сюда не
+ *  входит в задачу; подключить `data-cms` к новому полю схемы можно позже,
+ *  не трогая эту секцию.
+ * ----------------------------------------------------------------------------
+ *  РАСКЛАДКА `layout` (пропом, не вторым файлом — AGENT-PLAYBOOK §9)
+ *
+ *  `timeline` (дефолт) — всё описанное выше: вертикальный список + sticky-
+ *  панель + скролл-прогресс.
+ *
+ *  `rail` — конвейер: этапы в один горизонтальный ряд, соединённые волосяной
+ *  линией, у каждого кружок, моноширинное название и пояснение под ним.
+ *  Раскладка прототипа v9 (`.track`) для семи этапов деплоя. Отличия от
+ *  `timeline`, каждое осознанно:
+ *    • шаги здесь НЕ кликабельны (`<li>`, не `<button>`): выбирать нечего,
+ *      это одна последовательность, а не навигация по контенту;
+ *    • при въезде в экран кружки загораются по очереди слева направо
+ *      (`--color-success`, единственный хроматический цвет страницы, и
+ *      означает он ровно «работает»). Логика — во втором `<script>` ниже,
+ *      она не пересекается с прогрессом `timeline`;
+ *    • узкий экран прокручивает ряд ВНУТРИ себя (`overflow-x: auto`, полоса
+ *      скрыта). Вертикальный список тут ломает метафору конвейера, поэтому
+ *      слома раскладки нет вовсе. Ряд получает `tabindex="0"` — иначе
+ *      прокрутка скрытой полосой недоступна с клавиатуры (WCAG 2.1.1);
+ *    • `body` + `cmsScope` — заголовок и абзац приходят из синглтона
+ *      (`sections::deploy.*`). `cmsScope` необязателен, как у `PageHero`:
+ *      без него `data-cms` не печатается вовсе, и витрина `/ui-kit/`
+ *      остаётся вне карты рот-гварда.
+ *  Названия этапов остаются пропом `steps`: это `DEPLOY_STEPS` продукта, а не
+ *  контент клиента — коллекции под них нет и заводить её не надо.
+ * ============================================================================
+ */
+import ContentImage from '../ui/ContentImage.astro';
+import type { ImageMetadata } from 'astro';
+
+export interface Step {
+  title: string;
+  description: string;
+  /** Короткий чип у шага (например, срок) — необязателен. */
+  tag?: string;
+  /** id символа `SilhouetteSprite` (`sl-phone`, `sl-calcpad`, …). Игнорируется,
+   *  если задан `image`. */
+  icon?: string;
+  /** Готовое фото/иллюстрация — ключ реестра, публичный путь или
+   *  `ImageMetadata`. Перекрывает `icon` для этого шага. */
+  image?: ImageMetadata | string;
+}
+
+/** Демо-набор: нейтральные силуэты из `SilhouetteSprite` без товарной
+ *  специфики — годится как заглушка для любого проекта на этом стартере. */
+const DEMO_STEPS: Step[] = [
+  { title: 'Шаг 1', description: 'Короткое пояснение шага. Одно-два предложения.', tag: '1 день', icon: 'sl-phone' },
+  { title: 'Шаг 2', description: 'Короткое пояснение шага. Одно-два предложения.', icon: 'sl-calcpad' },
+  { title: 'Шаг 3', description: 'Короткое пояснение шага. Одно-два предложения.', icon: 'sl-swatch' },
+  { title: 'Шаг 4', description: 'Короткое пояснение шага. Одно-два предложения.', tag: 'Договор', icon: 'sl-stamp' },
+  { title: 'Шаг 5', description: 'Короткое пояснение шага. Одно-два предложения.', icon: 'sl-frame' },
+  { title: 'Шаг 6', description: 'Короткое пояснение шага. Одно-два предложения.', icon: 'sl-van' },
+];
+
+interface Props {
+  eyebrow?: string;
+  title?: string;
+  /** Абзац под заголовком. Пустая строка — абзаца нет (раскладка `rail`). */
+  body?: string;
+  steps?: Step[];
+  /** `timeline` — вертикальный таймлайн; `rail` — горизонтальный конвейер. */
+  layout?: 'timeline' | 'rail';
+  /** Префикс `collection::field` для `data-cms` заголовка и абзаца. Без него
+   *  атрибуты не печатаются вовсе — см. §5.5 и `PageHero`. */
+  cmsScope?: string;
+  /** Снять верхний отступ секции (блоки лендинга идут вплотную). */
+  tightTop?: boolean;
+  /** `id` секции, если нужен якорь. */
+  id?: string;
+  /** См. doc-comment `scroll-progress.ts`: доля экрана, где стартует
+   *  заполнение линии. */
+  startVh?: number;
+  /** См. doc-comment `scroll-progress.ts`: доля экрана, добавляемая к длине
+   *  коридора прогресса. */
+  spanVh?: number;
+}
+
+const {
+  eyebrow = 'Как мы работаем',
+  title = 'Путь от заявки до результата',
+  body = '',
+  steps = DEMO_STEPS,
+  layout = 'timeline',
+  cmsScope,
+  tightTop = false,
+  id,
+  startVh = 0.72,
+  spanVh = 0.3,
+} = Astro.props;
+
+if (!steps.length) throw new Error('<StepsSection>: нужен непустой массив steps');
+
+const rail = layout === 'rail';
+---
+
+<section id={id} class:list={['section', tightTop && 'section--tight-top']}>
+  <div class="container-page">
+    <div class:list={['mx-auto text-center', rail ? 'rail-head' : 'max-w-2xl']} data-reveal>
+      {eyebrow && <p class="eyebrow mb-3">{eyebrow}</p>}
+      <h2
+        class:list={rail ? 'rail-title' : 'text-3xl font-bold md:text-4xl'}
+        data-cms={cmsScope ? `${cmsScope}.title` : undefined}
+      >{title}</h2>
+      {body && (
+        <p class="rail-lead mt-6" data-cms={cmsScope ? `${cmsScope}.body` : undefined}>{body}</p>
+      )}
+    </div>
+
+    {rail ? (
+      <ol class="rail" tabindex="0" data-rail data-reveal>
+        {steps.map((step) => (
+          <li class="rail-s" data-rail-step>
+            <span class="rail-dot" aria-hidden="true" />
+            <span class="rail-t">{step.title}</span>
+            <span class="rail-g">{step.description}</span>
+          </li>
+        ))}
+      </ol>
+    ) : (
+    <div class="steps-grid mt-12" data-steps>
+      <div class="steps" data-progress-track data-start-vh={startVh} data-span-vh={spanVh} data-reveal>
+        <span class="steps-line" aria-hidden="true"><b data-progress-fill></b></span>
+        {
+          steps.map((step, i) => (
+            <button
+              type="button"
+              class={`step ${i === 0 ? 'is-active' : ''}`}
+              data-progress-item
+              aria-pressed={i === 0 ? 'true' : 'false'}
+            >
+              <span class="step-num" aria-hidden="true">{String(i + 1).padStart(2, '0')}</span>
+              <span class="step-body">
+                <h3 class="text-lg font-semibold">{step.title}</h3>
+                <p class="mt-1 text-sm text-muted">{step.description}</p>
+              </span>
+              {step.tag && (
+                <span class="tag inline-flex items-center rounded-full bg-accent/10 px-3 py-1 text-xs font-semibold text-accent">
+                  {step.tag}
+                </span>
+              )}
+            </button>
+          ))
+        }
+      </div>
+
+      <div class="steps-visual" data-steps-visual aria-hidden="true" data-reveal>
+        <div class="sv-stage">
+          {
+            steps.map((step, i) => (
+              <span class={`ph ph-slot sv-frame ${i === 0 ? 'is-show' : ''}`}>
+                {step.image ? (
+                  <ContentImage
+                    src={step.image}
+                    alt=""
+                    widths={[240, 360, 480]}
+                    sizes="(min-width: 900px) 360px, 60vw"
+                    loading="lazy"
+                    class="sv-frame-img"
+                  />
+                ) : (
+                  step.icon && (
+                    <svg style="color:var(--color-accent)">
+                      <use href={`#${step.icon}`} />
+                    </svg>
+                  )
+                )}
+              </span>
+            ))
+          }
+        </div>
+        <div class="sv-cap">
+          <span data-sv-cap-title>{steps[0]?.title}</span>
+          <span data-sv-cap-n>Шаг 1 из {steps.length}</span>
+        </div>
+      </div>
+    </div>
+    )}
+  </div>
+</section>
+
+<style>
+  /* Общая скоба для геометрии: без токенов темы, локальная переменная под
+     плавность переходов таймлайна. */
+  .steps-grid {
+    --steps-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+    gap: clamp(28px, 4vw, 64px);
+    align-items: start;
+  }
+
+  /* ---------- список шагов + заполняющаяся линия ---------- */
+  .steps {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding-left: 34px;
+  }
+  .steps-line {
+    position: absolute;
+    left: 10px;
+    top: 26px;
+    bottom: 26px;
+    width: 3px;
+    border-radius: 99px;
+    background: var(--color-line);
+    overflow: hidden;
+  }
+  .steps-line b {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 99px;
+    background: var(--color-accent);
+    transform: scaleY(0);
+    transform-origin: top;
+    will-change: transform;
+  }
+  .step {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    padding: 17px 8px;
+    border: none;
+    border-bottom: 1px solid var(--color-line);
+    background: none;
+    font: inherit;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+    transition: opacity 0.5s var(--steps-ease);
+    opacity: 0.55;
+  }
+  .step.is-active {
+    opacity: 1;
+  }
+  .step:last-child {
+    border-bottom: none;
+  }
+  .step:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+  /* Точка на линии, наравне с активным шагом. */
+  .step::after {
+    content: '';
+    position: absolute;
+    left: -30px;
+    top: 50%;
+    margin-top: -6px;
+    width: 12px;
+    height: 12px;
+    border-radius: 99px;
+    background: var(--color-paper);
+    border: 3px solid var(--color-line);
+    transition: border-color 0.4s var(--steps-ease), transform 0.4s var(--steps-ease);
+  }
+  .step.is-active::after {
+    border-color: var(--color-accent);
+    transform: scale(1.15);
+  }
+  /* Порядковый номер шага — из разметки (не CSS-счётчик), чтобы индекс не
+     разъезжался с `titles`/`activeStepIndex` в скрипте при любых будущих
+     фильтрах/условном рендере шагов. */
+  .step-num {
+    flex-shrink: 0;
+    min-width: 30px;
+    font-family: var(--font-heading);
+    font-weight: 900;
+    font-size: 1.15rem;
+    letter-spacing: -0.02em;
+    color: var(--color-ink);
+    opacity: 0.35;
+    transition: color 0.4s var(--steps-ease), opacity 0.4s var(--steps-ease);
+  }
+  .step.is-active .step-num {
+    color: var(--color-accent);
+    opacity: 1;
+  }
+  .step-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* ---------- sticky-панель с иллюстрацией активного шага ---------- */
+  .steps-visual {
+    position: sticky;
+    /* Синхронизировано с реальной высотой шапки (`--hdr-h`, см.
+       Header.astro); 5rem — тот же дефолт-фолбэк, что у
+       `.steps-visual`,
+       на случай, если переменная ещё не выставлена. */
+    top: var(--hdr-h, 5rem);
+    padding: 10px;
+    border-radius: var(--radius-lg);
+    background: var(--color-surface);
+  }
+  .sv-stage {
+    position: relative;
+    aspect-ratio: 4 / 3;
+    border-radius: calc(var(--radius-lg) - 4px);
+    overflow: hidden;
+  }
+  /* Кроссфейд слотов: `.ph`/`.ph-slot` из global.css задают фон и размер
+     иконки внутри — здесь только позиционирование и переход между кадрами
+     (второй `.ph` в стеке иначе лежал бы под первым в потоке документа). */
+  .sv-frame {
+    position: absolute;
+    inset: 0;
+    height: 100%;
+    opacity: 0;
+    transform: scale(1.04);
+    transition: opacity 0.6s var(--steps-ease), transform 0.9s var(--steps-ease);
+  }
+  .sv-frame.is-show {
+    opacity: 1;
+    transform: none;
+  }
+  .sv-frame-img {
+    width: 72%;
+    height: auto;
+    max-height: 86%;
+    object-fit: contain;
+    display: block;
+  }
+  .sv-cap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-family: var(--font-heading);
+    font-weight: 700;
+    font-size: 14px;
+    padding: 12px 8px 4px;
+  }
+  .sv-cap [data-sv-cap-n] {
+    color: var(--color-accent);
+    font-size: 12.5px;
+    letter-spacing: 0.06em;
+  }
+
+  @media (max-width: 900px) {
+    .steps-grid {
+      grid-template-columns: 1fr;
+    }
+    .steps-visual {
+      display: none;
+    }
+  }
+
+  @media (max-width: 480px) {
+    /* Чип срока не влезает рядом с текстом на узком экране — прячем, сам
+       текст шага важнее (то же решение, что у LM при 640px). */
+    .tag {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .step {
+      opacity: 1;
+    }
+  }
+
+  /* ==========================================================================
+     layout="rail" — конвейер деплоя. Геометрия снята с прототипа v9
+     (`.track`): 27px кружок, соединительный волосок на высоте его центра,
+     колонка 1fr, но не уже 128px — на этом пороге моноширинное название
+     этапа перестаёт помещаться в строку.
+     ========================================================================== */
+  .rail-head {
+    /* 46rem прототипа: строка заголовка ломается там же, где в эталоне. */
+    max-width: 46rem;
+  }
+  .rail-title {
+    font-weight: 800;
+    font-size: clamp(1.85rem, 3.3vw, 2.9rem);
+    letter-spacing: -0.035em;
+    line-height: 1.03;
+  }
+  .rail-lead {
+    color: var(--color-muted);
+    font-size: clamp(1.0625rem, 1.25vw, 1.28rem);
+    line-height: 1.62;
+  }
+
+  .rail {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    /* Ряд прокручивается ВНУТРИ себя: вертикальный список на телефоне ломает
+       метафору конвейера. Полоса скрыта (прототип), поэтому сам ряд —
+       фокусируемый, иначе прокрутить его с клавиатуры нечем. */
+    overflow-x: auto;
+    /* Отбивка от абзаца — шаг `--s-head` прототипа; здесь, а не утилитой
+       `mt-*`: у scoped-правила выше специфичность, и класс Tailwind оно
+       перебивало бы молча. `padding-bottom` — коридор под скрытую полосу. */
+    margin: clamp(40px, 4.5vw, 64px) 0 0;
+    padding: 0 0 8px;
+    list-style: none;
+    scrollbar-width: none;
+  }
+  .rail::-webkit-scrollbar {
+    display: none;
+  }
+  .rail-s {
+    position: relative;
+    min-width: 128px;
+    padding-top: 42px;
+    text-align: center;
+  }
+  /* Волосок между соседними этапами: от края кружка до края следующего. */
+  .rail-s::before {
+    content: '';
+    position: absolute;
+    top: 13px;
+    left: calc(50% + 17px);
+    right: calc(-50% + 17px);
+    height: 1px;
+    background: var(--color-line-strong);
+  }
+  .rail-s:last-child::before {
+    display: none;
+  }
+  .rail-dot {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 27px;
+    height: 27px;
+    border-radius: 50%;
+    border: 1.5px solid var(--color-line-strong);
+    background: var(--color-paper);
+    transition: border-color 0.6s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .rail-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: transparent;
+    transition: background-color 0.6s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  /* Зелёный здесь означает ровно одно — «этап отработал». */
+  .rail-s[data-on] .rail-dot {
+    border-color: var(--color-success);
+  }
+  .rail-s[data-on] .rail-dot::after {
+    background: var(--color-success);
+  }
+  .rail-t {
+    display: block;
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-size: 1rem;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+  .rail-g {
+    display: block;
+    margin-top: 5px;
+    padding-inline: 10px;
+    font-size: 0.9375rem;
+    line-height: 1.45;
+    color: var(--color-muted);
+  }
+  /* ── Узкий экран: змейка вместо прокрутки ────────────────────────────
+     Семь этапов в один ряд перестают помещаться ниже 1000px (семь колонок по
+     `min-width: 128px` плюс поля), и до сих пор ряд прокручивался внутри себя. Полоса прокрутки скрыта (так в прототипе),
+     поэтому на телефоне было видно два с половиной этапа из семи и НИ ОДНОГО
+     признака, что есть продолжение: конвейер выглядел оборванным.
+
+     Змейка сохраняет метафору: ряд слева направо, поворот вниз, следующий ряд
+     справа налево. Раскладка считается по `nth-child` с периодом 6 (две
+     строки по три), поэтому работает для любого числа этапов, а не только для
+     семи. Соединители при этом переставляются: горизонтальный волосок рисует
+     тот, у кого сосед СПРАВА (в обратной строке это следующий по порядку
+     этап), а вертикальный — тот, кем строка заканчивается. */
+  @media (max-width: 999px) {
+    .rail {
+      --rail-gap-y: 30px;
+      /* `dense` обязателен: явная колонка у 4-го этапа (третья) отправляет
+         автопотоку сигнал «строка пройдена», и 5-й с 6-м уезжали бы каждый на
+         свою строку — змейка рассыпалась в лесенку по одному этапу. */
+      grid-auto-flow: row dense;
+      grid-template-columns: repeat(3, 1fr);
+      gap: var(--rail-gap-y) 6px;
+      /* Прокрутки больше нет — значит и коридора под скрытую полосу тоже, а
+         вертикальным соединителям нужно выходить за пределы строки. */
+      overflow: visible;
+      padding-bottom: 0;
+    }
+    .rail-s {
+      min-width: 0;
+    }
+    /* Обратная строка: 4-й этап встаёт в третью колонку, 6-й — в первую. */
+    .rail-s:nth-child(6n + 4) {
+      grid-column: 3;
+    }
+    .rail-s:nth-child(6n + 5) {
+      grid-column: 2;
+    }
+    .rail-s:nth-child(6n + 6) {
+      grid-column: 1;
+    }
+    /* Горизонтальный волосок не нужен тем, кто стоит в третьей колонке:
+       справа от них край, а не сосед. */
+    .rail-s:nth-child(6n + 3)::before,
+    .rail-s:nth-child(6n + 4)::before {
+      display: none;
+    }
+    /* Поворот вниз — у последнего в строке (каждый третий), от кружка до
+       кружка следующей строки. */
+    .rail-s:nth-child(3n)::after {
+      content: '';
+      position: absolute;
+      top: 27px;
+      bottom: calc(-1 * var(--rail-gap-y));
+      left: 50%;
+      width: 1px;
+      margin-left: -0.5px;
+      background: var(--color-line-strong);
+    }
+    /* У последнего этапа продолжения нет — ни вбок, ни вниз. */
+    .rail-s:last-child::before,
+    .rail-s:last-child::after {
+      display: none;
+    }
+    .rail-t {
+      font-size: 0.9375rem;
+    }
+    .rail-g {
+      padding-inline: 2px;
+      font-size: 0.875rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rail-dot,
+    .rail-dot::after {
+      transition: none;
+    }
+  }
+</style>
+
+<script>
+  import { activeStepIndex, stepsProgress } from '../../lib/scroll-progress';
+
+  /**
+   * Скролл-прогресс таймлайна: см. doc-comment файла и `scroll-progress.ts`.
+   * SPA-safe module-scope cleanup.
+   */
+  const cleanups: Array<() => void> = [];
+
+  function teardown(): void {
+    while (cleanups.length) cleanups.pop()!();
+  }
+  document.addEventListener('astro:before-swap', teardown);
+
+  function initOne(root: HTMLElement): void {
+    const track = root.querySelector<HTMLElement>('[data-progress-track]');
+    const fill = root.querySelector<HTMLElement>('[data-progress-fill]');
+    const items = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-progress-item]'));
+    const frames = Array.from(root.querySelectorAll<HTMLElement>('.sv-frame'));
+    const capTitle = root.querySelector<HTMLElement>('[data-sv-cap-title]');
+    const capN = root.querySelector<HTMLElement>('[data-sv-cap-n]');
+    if (!track || !fill || !items.length) return;
+
+    const titles = items.map((el) => el.querySelector('h3')?.textContent?.trim() ?? '');
+    const total = items.length;
+    let current = -1;
+
+    function setActive(i: number): void {
+      i = Math.min(total - 1, Math.max(0, i));
+      if (i === current) return;
+      current = i;
+      items.forEach((el, j) => {
+        el.classList.toggle('is-active', j === i);
+        el.setAttribute('aria-pressed', j === i ? 'true' : 'false');
+      });
+      frames.forEach((el, j) => el.classList.toggle('is-show', j === i));
+      if (capTitle) capTitle.textContent = titles[i] ?? '';
+      if (capN) capN.textContent = `Шаг ${i + 1} из ${total}`;
+    }
+    setActive(0);
+
+    items.forEach((el, i) => {
+      el.addEventListener('click', () => setActive(i));
+    });
+
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    if (reduce) {
+      fill.style.transform = 'none';
+      items.forEach((el) => {
+        el.classList.add('is-active');
+        el.setAttribute('aria-pressed', 'true');
+      });
+      return; // линия статична, без скролл-прогресса — см. doc-comment файла
+    }
+
+    const startVh = Number(track.dataset.startVh ?? '0.72');
+    const spanVh = Number(track.dataset.spanVh ?? '0.3');
+
+    function update(): void {
+      const rect = track!.getBoundingClientRect();
+      const progress = stepsProgress({
+        top: rect.top,
+        height: rect.height,
+        viewportHeight: window.innerHeight,
+        startVh,
+        spanVh,
+      });
+      fill!.style.transform = `scaleY(${progress.toFixed(4)})`;
+      setActive(activeStepIndex(progress, total));
+    }
+
+    let ticking = false;
+    function onScroll(): void {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        update();
+        ticking = false;
+      });
+    }
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    update();
+
+    cleanups.push(() => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    });
+  }
+
+  /**
+   * layout="rail": кружки конвейера загораются по очереди слева направо, один
+   * раз, когда ряд въехал в экран. Наблюдатель отключается сразу после
+   * первого пересечения — это разовая «прокрутка ленты», а не индикатор
+   * прогресса.
+   *
+   * REDUCED MOTION: все точки помечаются `data-on` немедленно, наблюдатель не
+   * создаётся вовсе — пользователь видит финальное состояние без движения.
+   *
+   * SPA-safe той же скобкой `cleanups`, что и таймлайн: `astro:before-swap`
+   * отключает наблюдателей и гасит ещё не сработавшие таймеры, иначе
+   * отложенный `setTimeout` дописал бы атрибут в узел уже снесённой страницы.
+   */
+  function initRail(root: HTMLElement): void {
+    const steps = Array.from(root.querySelectorAll<HTMLElement>('[data-rail-step]'));
+    if (!steps.length) return;
+
+    // Перерисовка с нуля: при возврате по SPA-навигации разметка приходит
+    // из кэша уже «загоревшейся».
+    steps.forEach((el) => el.removeAttribute('data-on'));
+
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    if (reduce) {
+      steps.forEach((el) => el.setAttribute('data-on', ''));
+      return;
+    }
+
+    const timers: number[] = [];
+    const io = new IntersectionObserver(
+      ([entry], obs) => {
+        if (!entry.isIntersecting) return;
+        obs.disconnect();
+        steps.forEach((el, i) => {
+          timers.push(window.setTimeout(() => el.setAttribute('data-on', ''), 450 + i * 200));
+        });
+      },
+      { threshold: 0.3 },
+    );
+    io.observe(root);
+
+    cleanups.push(() => {
+      io.disconnect();
+      timers.forEach((t) => window.clearTimeout(t));
+    });
+  }
+
+  function init(): void {
+    teardown();
+    document.querySelectorAll<HTMLElement>('[data-steps]').forEach(initOne);
+    document.querySelectorAll<HTMLElement>('[data-rail]').forEach(initRail);
+  }
+
+  document.addEventListener('astro:page-load', init);
+</script>

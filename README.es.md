@@ -19,7 +19,7 @@ Conecta un repositorio Git y pulsa Deploy: build, HTTPS, dominios y rollback ya 
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases/latest"><img alt="Última versión" src="https://img.shields.io/github/v/release/ARTFROST1/FreimDeploy?include_prereleases&sort=semver&style=for-the-badge&label=release&color=38bdf8&logo=github&logoColor=white"></a>
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases"><img alt="Descargas" src="https://img.shields.io/github/downloads/ARTFROST1/FreimDeploy/total?style=for-the-badge&label=downloads&color=22c55e"></a>
   <img alt="Tiempo de instalación" src="https://img.shields.io/badge/instalación-~10_minutos-6366f1?style=for-the-badge">
-  <a href="LICENSE"><img alt="Licencia" src="https://img.shields.io/badge/license-proprietary-64748b?style=for-the-badge"></a>
+  <a href="LICENSE"><img alt="Licencia" src="https://img.shields.io/badge/license-MIT-64748b?style=for-the-badge"></a>
   <a href="https://github.com/ARTFROST1/FreimSite"><img alt="Plantilla de sitio: FreimSite" src="https://img.shields.io/badge/site_template-FreimSite-111316?style=for-the-badge"></a>
 </p>
 
@@ -385,9 +385,7 @@ Sí: instala Freim Deploy en el servidor nuevo y restaura una copia de seguridad
 <details>
 <summary><b>¿El código fuente es abierto?</b></summary>
 
-No. Este repositorio distribuye el instalador y las builds listas para ejecutar; el código de la
-aplicación es privado. Las actualizaciones van firmadas y se verifican automáticamente antes de
-instalarse.
+Sí. El [código fuente](CONTRIBUTING.md) se publica bajo la licencia MIT. Las actualizaciones se verifican antes de instalarlas.
 
 </details>
 
@@ -395,7 +393,7 @@ instalarse.
 
 ## Documentación
 
-Todo lo necesario para usar Freim Deploy sin acceso a su código fuente está en
+Todo lo necesario para usar Freim Deploy está en
 **[docs/](docs/)** (en inglés):
 
 | Documento | De qué trata |
@@ -423,8 +421,9 @@ reportando a nadie, que es exactamente por lo que funciona bien en el VPS más b
 
 ## Licencia
 
-Propietaria — ver [LICENSE](LICENSE). El instalador es público para que pueda leerse antes de
-ejecutarlo; el código fuente de la aplicación no se distribuye.
+Consulta [LICENSE](LICENSE) para leer la licencia MIT.
+
+La [guía de contribución](CONTRIBUTING.md) explica cómo compilar y probar Freim Deploy en local.
 
 <div align="center">
 <br>

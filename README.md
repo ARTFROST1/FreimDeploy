@@ -19,7 +19,7 @@ Connect a Git repo, press Deploy: build, HTTPS, domain and rollback are handled 
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ARTFROST1/FreimDeploy?include_prereleases&sort=semver&style=for-the-badge&label=release&color=38bdf8&logo=github&logoColor=white"></a>
   <a href="https://github.com/ARTFROST1/FreimDeploy/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/ARTFROST1/FreimDeploy/total?style=for-the-badge&label=downloads&color=22c55e"></a>
   <img alt="Install time" src="https://img.shields.io/badge/setup-~10_minutes-6366f1?style=for-the-badge">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-proprietary-64748b?style=for-the-badge"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-64748b?style=for-the-badge"></a>
   <a href="https://github.com/ARTFROST1/FreimSite"><img alt="Site template: FreimSite" src="https://img.shields.io/badge/site_template-FreimSite-111316?style=for-the-badge"></a>
 </p>
 
@@ -378,8 +378,7 @@ Yes — install Freim Deploy on the new server and restore a backup.
 <details>
 <summary><b>Is the source code open?</b></summary>
 
-No. This repository distributes the installer and the ready-to-run builds; the application source
-is private. Updates are signed and verified automatically before they are installed.
+Yes. The [source code](CONTRIBUTING.md) is available under the MIT license. Release updates are signed and verified before installation.
 
 </details>
 
@@ -387,7 +386,7 @@ is private. Updates are signed and verified automatically before they are instal
 
 ## Documentation
 
-Everything needed to run Freim Deploy without access to its source code lives in
+Everything needed to run Freim Deploy lives in
 **[docs/](docs/)**:
 
 | Document | What is in it |
@@ -415,8 +414,9 @@ is exactly why it runs happily on the cheapest VPS you can rent.
 
 ## License
 
-Proprietary — see [LICENSE](LICENSE). The installer is public so it can be read before it runs; the
-application source code is not distributed.
+See [LICENSE](LICENSE) for the MIT license.
+
+Read the [contribution guide](CONTRIBUTING.md) to build and test Freim Deploy locally.
 
 <div align="center">
 <br>

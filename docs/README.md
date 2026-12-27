@@ -1,6 +1,11 @@
+---
+обновлено: 2026-12-27
+связано:
+  - CONTRIBUTING.md
+---
 # Documentation
 
-Everything you need to run Freim Deploy without access to its source code.
+Everything you need to run Freim Deploy on your own server.
 
 > The product was renamed from FrostDeploy to Freim Deploy. Nothing on the server was renamed:
 > the paths, the `frostdeploy` command and the `frostdeploy.json` file in your repository keep
@@ -8,6 +13,7 @@ Everything you need to run Freim Deploy without access to its source code.
 
 | Document | What is in it |
 |---|---|
+| [Contribution guide](../CONTRIBUTING.md) | Build and test the platform locally |
 | [first-deploy.md](first-deploy.md) | From a fresh install to your first site live on HTTPS |
 | [frostdeploy-json.md](frostdeploy-json.md) | **The configuration reference.** How to describe a project: build, start command, static output, monorepos, python workers, several services in one repository |
 | [environment-variables.md](environment-variables.md) | Build time versus runtime, which variables reach the build and why secrets do not |

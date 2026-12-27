@@ -1,0 +1,304 @@
+name: release
+
+# Два способа выпустить релиз:
+#  1. Кнопка «Run workflow» (workflow_dispatch) — Actions → release → Run workflow.
+#     Поле «version» можно оставить пустым: номер выведет release-version.sh.
+#  2. Пуш тега `v*` вручную / `pnpm release` — старый путь, работает как раньше.
+#
+# The build job has read-only access. Tag creation, signing and publication
+# happen on a separate runner in the release-signing environment.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия без "v" (пусто = следующий rc автоматически, напр. 0.2.0-rc.18)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # ── СБОРКА ─────────────────────────────────────────────────────────────────
+  # Здесь выполняется недоверенный код (зависимости и их lifecycle-скрипты).
+  # Секрета публикации в этом job нет.
+  build:
+    if: >-
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # нужны все теги, чтобы вычислить следующий rc
+          # Не оставлять токен в .git/config: шаги ниже ставят зависимости и
+          # запускают сторонний код. Тег ниже пушится явным токеном.
+          persist-credentials: false
+
+      # ── SHELLCHECK (ROADMAP §3.36) ──────────────────────────────────────
+      # `scripts/**` — это root-хелперы, установщик и серверный CLI: код, который
+      # выполняется от root на чужих серверах и читается ровно тогда, когда в
+      # панель уже не войти. `build/**` — производство того самого тарбола,
+      # который там распаковывается: ошибка в assemble/fetch-vendor не роняет
+      # чужой сервер напрямую, но собирает то, что на него уедет. Ни
+      # `set -euo pipefail`, ни `bash -n` не ловят целый
+      # класс ошибок в нём: QA F-24 — обратные кавычки в heredoc с незакавыченным
+      # разделителем — синтаксически валидны, скрипт не роняют, а `frostdeploy
+      # help` печатал `owner: command not found` и терял имя аккаунта. Ловит это
+      # shellcheck, замечанием SC2006.
+      #
+      # Отсюда два правила этого шага:
+      #  * Порог severity НЕ поднимать. SC2006 и SC1003 — уровня `note`; переход
+      #    на `--severity=warning` «ради тишины» вернул бы ровно ту дыру, из-за
+      #    которой шаг и появился. Замечание, которое не надо чинить, гасится
+      #    точечным `# shellcheck disable=SCxxxx  # почему` в самом скрипте.
+      #  * Шаг стоит ПЕРВЫМ, до «Resolve version»: он не требует ни node, ни
+      #    зависимостей, а падение после «Resolve version» оставило бы в репо
+      #    запушенный тег без релиза.
+      #
+      # Список файлов не захардкожен: берём всё из `git ls-files scripts build`,
+      # у чего расширение .sh или shebang шелла. Новый хелпер попадает под
+      # линтер сам, без правки этого файла. Симлинки пропускаем —
+      # `scripts/dist/*` указывают на те же файлы в корне `scripts/`, и без
+      # пропуска каждое замечание печаталось бы дважды.
+      #
+      # `build/**` вошло в область 2026-09-03 (§3.36-остаток). Мешал ровно один
+      # файл: `build/vendor-pins.sh` — sourced-фрагмент без shebang'а, то есть
+      # SC2148 плюс пять SC2034 на пины, которые по построению читает не он.
+      # Оба замечания погашены директивами В САМОМ ФАЙЛЕ, а не порогом severity
+      # здесь: порог обесценил бы гейт целиком (см. правило выше).
+      #
+      # SC1091 («не могу перейти в sourced-файл») исключён глобально: источники
+      # тут — рантайм-артефакты клиентского сервера (`/opt/frostdeploy/.env`),
+      # которых на раннере нет по построению. Часть скриптов уже несёт локальный
+      # `# shellcheck source=/dev/null` — этого замечания они не давали и так.
+      # Версия линтера ПРИБИТА, а не берётся из образа раннера. Первый же прогон
+      # гейта (rc.94) показал, зачем: shellcheck 0.9.0 с образа отверг две
+      # строки, которые 0.11.0 у разработчика пропускает. Гейт, чей вердикт
+      # зависит от того, что сегодня в образе, однажды упадёт на постороннем
+      # коде и обесценится — а `scripts/` ставится root'ом на клиентские
+      # серверы, тут гейт нужен предсказуемый. Тот же номер держи у себя
+      # локально, иначе прополка «чисто у меня» ничего не значит.
+      - name: Shellcheck (scripts/** и build/**)
+        env:
+          SHELLCHECK_VERSION: '0.11.0'
+          SHELLCHECK_SHA256: '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198'
+        run: |
+          set -euo pipefail
+          # В $RUNNER_TEMP, а не в /usr/local/bin: право записи туда — свойство
+          # образа, и молчаливо отвалится при его смене.
+          bin="${RUNNER_TEMP}/shellcheck-bin"
+          mkdir -p "${bin}"
+          archive="${RUNNER_TEMP}/shellcheck.tar.xz"
+          curl -fsSL \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            -o "${archive}"
+          printf '%s  %s\n' "${SHELLCHECK_SHA256}" "${archive}" | sha256sum -c -
+          tar -xJf "${archive}" --strip-components=1 -C "${bin}" \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          export PATH="${bin}:${PATH}"
+          shellcheck --version
+          files=()
+          while IFS= read -r f; do
+            [ -L "$f" ] && continue
+            case "$f" in *.sh) files+=("$f"); continue ;; esac
+            head -n1 "$f" | grep -Eq '^#!.*\b(bash|sh)\b' && files+=("$f")
+          done < <(git ls-files scripts build)
+          echo "Проверяю ${#files[@]} скриптов:"; printf '  %s\n' "${files[@]}"
+          shellcheck --format=gcc --exclude=SC1091 "${files[@]}"
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          cmp install.sh scripts/dist/install.sh
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_VERSION" ]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION=$(bash scripts/release-version.sh next)
+            fi
+          else
+            VERSION="${REF_NAME#v}"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+            echo "::error::Expected a release version in X.Y.Z or X.Y.Z-rc.N format."
+            exit 1
+          fi
+          bash scripts/release-version.sh check "$VERSION"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.4' # ABI бинарника better-sqlite3 — только Node 22
+          cache: pnpm
+
+      # Здесь --ignore-scripts НЕ ставим: better-sqlite3 без install-скрипта не
+      # получит нативный бинарник и `pnpm test` упадёт.
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Типы проверяются ОТДЕЛЬНЫМ шагом: vitest транспилирует через esbuild
+      # без проверки типов, поэтому дрейф контракта между packages/db и
+      # packages/shared (JobType без 'restore', BKP-F3) проходил все тесты
+      # зелёным. Шаг стоит до тестов — он на порядок быстрее.
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Build UI
+        run: pnpm build:panel
+
+      # client-portal/frontend — теперь член pnpm-workspace (UI-редизайн,
+      # поставка 3 таск 1): root `pnpm install --frozen-lockfile` шагом выше
+      # уже поставил его зависимости (включая @fd/uikit workspace:*) из
+      # единого lockfile'а репо, отдельный npm ci тут не нужен. Смысл
+      # прежнего --ignore-scripts сохраняется политикой pnpm 10: lifecycle-
+      # скрипты зависимостей блокированы по умолчанию, разрешены только
+      # onlyBuiltDependencies в корневом package.json (better-sqlite3,
+      # esbuild) — ни tailwindcss, ни @tailwindcss/vite скриптов не требуют.
+      - name: Build portal frontend
+        run: pnpm --filter @fd/client-portal-frontend run build
+
+      - name: Bundle backends
+        run: pnpm build:bundle
+
+      # restic + sqlite3 CLI, pinned by version+SHA256 in build/vendor-pins.sh.
+      # Cache key is the pins file's own hash: bumping a pin invalidates the
+      # cache and forces a real re-download+re-verify; an unchanged pins file
+      # reuses binaries already verified on a previous run. assemble.sh (next
+      # step) never downloads anything itself -- it fails loudly if
+      # build/vendor/* is missing, so this step must run first.
+      - name: Cache vendor binaries (restic, sqlite3)
+        id: vendor-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/vendor
+          key: vendor-${{ hashFiles('build/vendor-pins.sh') }}
+
+      - name: Fetch vendor binaries (restic, sqlite3)
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        run: bash build/fetch-vendor.sh
+
+      - name: Assemble tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash build/assemble.sh "$VERSION"
+
+      - name: Smoke test
+        run: bash build/smoke-test.sh dist/frostdeploy-*-linux-x64.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-tarball
+          path: dist/frostdeploy-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-tarball
+          path: dist
+
+      - name: Sign the release tarball
+        env:
+          FD_SIGNING_KEY: ${{ secrets.FD_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${FD_SIGNING_KEY}" ] || { echo "::error::FD_SIGNING_KEY не задан — релиз без подписи не публикуем"; exit 1; }
+          TARBALL="dist/frostdeploy-${VERSION}-linux-x64.tar.gz"
+          KEY="$(mktemp)"; chmod 600 "$KEY"
+          printf '%s\n' "${FD_SIGNING_KEY}" > "$KEY"
+          openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TARBALL" -out "${TARBALL}.sig"
+          sha256sum "$TARBALL" | awk '{print $1}' > "${TARBALL}.sha256"
+          shred -u "$KEY" 2>/dev/null || rm -f "$KEY"
+          # Проверяем СВОЮ ЖЕ подпись публичным ключом, который вшит в install.sh:
+          # если ключи разъедутся, узнать об этом надо здесь, а не на сервере
+          # клиента посреди обновления.
+          sed -n '/-----BEGIN PUBLIC KEY-----/,/-----END PUBLIC KEY-----/p' \
+            scripts/dist/install.sh | sed 's/^# \{0,1\}//' > /tmp/pub.pem
+          # sed молчит, когда ничего не совпало: съедет комментарий вокруг
+          # PEM-блока — и /tmp/pub.pem окажется пустым, а openssl ниже упадёт
+          # с вердиктом «секрет не соответствует вшитому ключу». Это отправило
+          # бы выпускающего ротировать FD_SIGNING_KEY при полностью исправном
+          # ключе. Диагноз «ключ не найден» обязан звучать отдельно от
+          # диагноза «ключ не тот».
+          grep -q -- '-----END PUBLIC KEY-----' /tmp/pub.pem \
+            || { echo "::error::в scripts/dist/install.sh не нашёлся PEM-блок публичного ключа — проверять подпись нечем (сам ключ при этом может быть в полном порядке)"; exit 1; }
+          openssl pkeyutl -verify -rawin -pubin -inkey /tmp/pub.pem \
+            -sigfile "${TARBALL}.sig" -in "$TARBALL" \
+            || { echo "::error::подпись не проходит проверку ключом из install.sh — секрет FD_SIGNING_KEY не соответствует вшитому публичному ключу"; exit 1; }
+          echo "sha256: $(cat "${TARBALL}.sha256")"
+
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          base="frostdeploy-${VERSION}-linux-x64.tar.gz"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${tag}" \
+            --jq ".[] | select(.ref == \"refs/tags/${tag}\") | .ref")"
+          if [ -z "$existing" ]; then
+            [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${tag}" -f sha="$GITHUB_SHA"
+          else
+            tagged_commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tag}" --jq .sha)"
+            if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $tag points to a different commit."
+              exit 1
+            fi
+          fi
+
+          existing_release="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .draft")"
+          case "$existing_release" in
+            true) ;;
+            false)
+              echo "::error::Release $tag is already published."
+              exit 1
+              ;;
+            *)
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+                --title "Freim Deploy ${VERSION}" --notes "Built from ${GITHUB_SHA}"
+              ;;
+          esac
+
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            "dist/${base}" "dist/${base}.sig" "dist/${base}.sha256"
+          assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for name in "$base" "${base}.sig" "${base}.sha256"; do
+            grep -Fxq "$name" <<< "$assets" || { echo "::error::Missing release asset: $name"; exit 1; }
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

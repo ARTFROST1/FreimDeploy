@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+#
+# fd-create-user — root-owned VALIDATING helper for per-site unix users.
+# Installed by harden-host.sh to /usr/local/lib/frostdeploy/fd-create-user.
+#
+# ─── Why this file exists (audit finding C-3, sudoers/code desync) ────────────
+#
+# The old whitelist and the actual pipeline had drifted apart:
+#
+#   sudoers said        useradd --system --shell /usr/sbin/nologin fd-app-*
+#   the code runs       useradd --system --no-create-home --shell /usr/sbin/nologin fd-<project>
+#                       (server/src/pipeline/unix-user.ts)
+#
+# Different flags AND a different prefix — so every `sudo useradd` was denied.
+# `chgrp`, `chmod` and `userdel`, which the same file also calls, were never
+# whitelisted at all. Net effect measured on the live control plane: NO `fd-*`
+# users exist, i.e. the per-site isolation that the whole multitenant story
+# rests on silently did not work. That pressure is what produces
+# `NOPASSWD:ALL` grants in the wild, so the fix is to make the legitimate
+# operations possible in a bounded way rather than to widen the glob.
+#
+# The two old glob rules were also unsound in themselves, because sudo matches
+# argument specs with fnmatch() over the JOINED argument string and WITHOUT
+# FNM_PATHNAME — `*` matches spaces and `/`:
+#
+#   * `useradd … fd-app-*` also authorises `useradd … fd-app-x -o -u 0`,
+#     i.e. a second uid-0 account (trailing `*` swallows extra arguments).
+#   * `chown -R fd-app-* /srv/frostdeploy/*` also authorises
+#     `chown -R fd-app-x /srv/frostdeploy/../../etc`.
+#
+# This helper takes fixed, non-negotiable useradd flags, validates the account
+# name itself, and canonicalises every path against the allowed project roots,
+# so neither trick works.
+#
+# ─── Usage (contract for server/src/pipeline/unix-user.ts) ────────────────────
+#
+#   sudo /usr/local/lib/frostdeploy/fd-create-user fd-<project>
+#       create the nologin system user (idempotent, exit 0 if it exists)
+#
+#   sudo /usr/local/lib/frostdeploy/fd-create-user --grant fd-<project> <baseDir> <sharedDir>
+#       chgrp -R fd-<project> baseDir; chmod -R g+rX baseDir; chmod -R g+rwX sharedDir
+#       (exactly what applyProjectOwnership() does today, nothing more)
+#
+#   sudo /usr/local/lib/frostdeploy/fd-create-user --build-own fd-<project> <releaseDir>
+#       chown -R fd-<project> releaseDir — на время сборки, чтобы она могла идти
+#       под непривилегированным пользователем (см. fd-run-build)
+#
+#   sudo /usr/local/lib/frostdeploy/fd-create-user --build-reclaim fd-<project> <releaseDir>
+#       вернуть каталог владельцу дерева (определяется по родителю, не аргументом)
+#       + g+rX: сайту нужно читать свой код, а не менять его
+#
+#   sudo /usr/local/lib/frostdeploy/fd-create-user --remove fd-<project>
+#       userdel (best-effort, never touches a uid-0 or non-fd- account)
+#
+set -euo pipefail
+
+# Инвариант локали (BKP-F6, docs/map/security.md). Диапазоны в bash-регексах
+# сравниваются по КОЛЛАЦИИ локали, а не по кодам символов: под en_US.UTF-8
+# (дефолт Debian) glibc сортирует aAbBcC…, и `[a-z0-9]` в USER_RE ниже
+# перестаёт значить «строчная латиница» — `fd-Shop` проходит проверку, которая
+# написана, чтобы его не пропустить. Пин возвращает диапазонам смысл «по байтам».
+export LC_ALL=C
+
+BASE_DIRS_FILE="/etc/frostdeploy/base-dirs"
+DEFAULT_BASE_DIR="/srv/frostdeploy"
+# 32 is the useradd limit; the fd- prefix eats 3.
+USER_RE='^fd-[a-z0-9][a-z0-9-]{0,28}$'
+
+die() { echo "fd-create-user: $1" >&2; exit 1; }
+
+[[ ${EUID} -eq 0 ]] || die "must run as root (via the sudoers whitelist)"
+
+# ─── Запись в базу пользователей из-под ProtectSystem=strict ──────────────────
+#
+# Панель (frostdeploy.service) работает с ProtectSystem=strict: systemd
+# перемонтирует всю иерархию read-only ВНУТРИ mount-namespace сервиса, кроме
+# перечисленных ReadWritePaths. `sudo` из namespace не выходит — он меняет uid,
+# а не монтирование. Поэтому этот хелпер, уже будучи root, не мог создать
+# /etc/passwd.lock, и useradd падал за 9 миллисекунд с
+#
+#   useradd: cannot lock /etc/passwd; try again later.
+#
+# Сообщение вводит в заблуждение: ждать бесполезно, /etc read-only постоянно.
+# Наблюдаемый эффект — на хосте самой панели per-site пользователи не
+# создавались НИКОГДА (аудит: «ни одного fd-* на control plane»): сперва из-за
+# рассинхрона sudoers (C-3), а после его починки — из-за namespace. Ловит это
+# не только node-деплой: изоляция сборки заводит fd-<project> до install, так
+# что падал даже статический сайт без сборки.
+#
+# ReadWritePaths=/etc в юните открыл бы root-хелперам всю /etc (sudoers.d,
+# cron.d, ssh — ровно пути эскалации). Вместо этого в namespace хоста уходит
+# ТОЛЬКО запись в базу пользователей: та операция, ради которой хелпер и
+# существует, с теми же фиксированными флагами и той же валидацией имени.
+#
+# Где namespace свой (ssh на удалённый сервер, ручной запуск) — префикс пустой
+# и поведение байт-в-байт прежнее.
+HOST_NS=()
+if [[ -r /proc/1/ns/mnt ]] \
+  && [[ "$(readlink /proc/self/ns/mnt 2>/dev/null || true)" \
+     != "$(readlink /proc/1/ns/mnt 2>/dev/null || true)" ]] \
+  && command -v nsenter >/dev/null 2>&1 \
+  && nsenter --mount=/proc/1/ns/mnt -- true 2>/dev/null; then
+  HOST_NS=(nsenter --mount=/proc/1/ns/mnt --)
+fi
+# `${a[@]+"${a[@]}"}` — пустой массив под `set -u` на bash < 4.4 иначе фатален.
+host_ns() { ${HOST_NS[@]+"${HOST_NS[@]}"} "$@"; }
+
+# access(2) учитывает флаги монтирования, поэтому под root это проверка именно
+# «/etc доступна на запись ЗДЕСЬ», а не проверка битов доступа.
+etc_writable() { host_ns test -w /etc; }
+
+# Диагностика вместо «try again later»: у useradd один код выхода и на
+# read-only /etc, и на занятый лок, а лечение у них противоположное.
+explain_passwd_failure() {
+  if etc_writable; then
+    die "$1 failed (see the output above)"
+  fi
+  die "$1 failed: /etc is read-only in this mount namespace. The panel runs under \
+ProtectSystem=strict, so user-database writes must happen in the host namespace — this \
+helper does that via nsenter, which is missing or blocked here. Install util-linux and \
+re-run harden-host.sh."
+}
+
+allowed_roots=()
+if [[ -f "${BASE_DIRS_FILE}" ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="${line// /}"
+    [[ -n "${line}" && "${line}" == /* ]] && allowed_roots+=("${line%/}")
+  done < "${BASE_DIRS_FILE}"
+fi
+[[ ${#allowed_roots[@]} -gt 0 ]] || allowed_roots=("${DEFAULT_BASE_DIR}")
+
+# Canonicalise, then require the result to be strictly INSIDE a root. realpath -e
+# also means a symlink planted by the unprivileged user cannot redirect the chmod
+# out of the tree, and the trailing-slash comparison stops /srv/frostdeployX.
+resolve_in_tree() {
+  local p canon root
+  p="$1"
+  [[ "${p}" == /* ]] || die "path must be absolute: ${p}"
+  canon="$(realpath -e -- "${p}" 2>/dev/null)" || die "path does not exist: ${p}"
+  for root in "${allowed_roots[@]}"; do
+    if [[ "${canon}" == "${root}"/* ]]; then
+      printf '%s\n' "${canon}"
+      return 0
+    fi
+  done
+  die "path ${p} is outside the allowed project roots (${allowed_roots[*]})"
+}
+
+validate_user() {
+  [[ "$1" =~ ${USER_RE} ]] || die "refusing account name '$1' (expected ${USER_RE})"
+}
+
+case "${1:-}" in
+  --grant)
+    [[ $# -eq 4 ]] || die "usage: fd-create-user --grant <fd-user> <baseDir> <sharedDir>"
+    validate_user "$2"
+    getent passwd "$2" >/dev/null || die "account $2 does not exist"
+    [[ "$(id -u -- "$2")" != "0" ]] || die "account $2 resolves to uid 0"
+    # `|| exit 1`: die() inside a command substitution only kills the subshell,
+    # so the failure has to be propagated explicitly here.
+    base="$(resolve_in_tree "$3")" || exit 1
+    shared="$(resolve_in_tree "$4")" || exit 1
+    # shared must live under base — it is the project's own shared/ directory
+    [[ "${shared}" == "${base}"/* || "${shared}" == "${base}" ]] \
+      || die "sharedDir ${shared} is not inside baseDir ${base}"
+    chgrp -R -- "$2" "${base}"
+    chmod -R g+rX -- "${base}"
+    chmod -R g+rwX -- "${shared}"
+    # Мир не читает дерево проекта — и это НЕ дубль ретрофита harden-host.sh
+    # (ROADMAP §6.4), а единственное место, которое доезжает до ДОБАВЛЕННЫХ
+    # серверов.
+    #
+    # §6.4 закрыт с посылкой «свежие установки дают 0750 через UMask=0027
+    # юнита панели». Посылка верна только на хосте САМОЙ панели. На добавленном
+    # сервере каталоги создаёт SSH-сессия, у неё umask 0022 — дерево выходит
+    # 0755, и любой сайт хоста перечисляет и читает исходники соседнего.
+    # Проверено живьём 2026-09-07 на 157: `fd-ms3-file` прочитал
+    # `/srv/frostdeploy/ms2-db/current/web/package.json` (секреты при этом
+    # закрыты — env 0660).
+    #
+    # Ретрофит из harden-host.sh туда не приходит: на добавленном сервере нет
+    # CLI `frostdeploy`, а значит и `frostdeploy update`, который его зовёт;
+    # harden отрабатывает ровно один раз, на онбординге через
+    # bootstrap-server.sh, и проекты, созданные ПОЗЖЕ, остаются 0755 навсегда.
+    #
+    # Почему здесь: `--grant` зовётся `applyProjectOwnership` на КАЖДОМ деплое
+    # и на любом сервере, поэтому режим перестаёт зависеть от umask сессии, а
+    # уже существующие деревья вылечиваются первым же деплоем.
+    #
+    # Почему `o-rw` символьно и БЕЗ `-R` — те же две причины, что у ретрофита:
+    # `o+x` на этих каталогах рабочий (Caddy доходит до docroot через `o+X` по
+    # предкам, см. grantWebServerAccess), а рекурсия сняла бы намеренный `o+rX`
+    # с самого docroot внутри `releases/<ts>/`.
+    chmod o-rw -- "${base}"
+    # Явный `if`, а не `[[ … ]] && chmod`: под `set -e` ложный тест в конце
+    # ветки уронил бы весь вызов, и деплой падал бы на проекте, у которого
+    # каталога releases ещё нет — то есть на первом же.
+    if [[ -d "${base}/releases" ]]; then
+      chmod o-rw -- "${base}/releases"
+    fi
+    echo "fd-create-user: granted $2 group access to ${base} (rw on ${shared})"
+    ;;
+
+  # ─── Изоляция сборки ──────────────────────────────────────────────────────
+  # `npm install` и `npm run build` выполняют код репозитория и всех его
+  # зависимостей. Чтобы гонять их под fd-<project> (см. fd-run-build), этот
+  # пользователь должен ВЛАДЕТЬ каталогом релиза: группового доступа мало, сборка
+  # создаёт файлы и каталоги.
+  #
+  # Владение отдаётся временно и только на каталог релиза, а не на всё дерево.
+  # После сборки --build-reclaim возвращает его панели, иначе ломается уборка
+  # старых релизов: `rm -rf` требует записи в КАЖДЫЙ подкаталог, а панель в
+  # группе проекта не состоит и в чужие каталоги писать не может.
+  --build-own)
+    [[ $# -eq 3 ]] || die "usage: fd-create-user --build-own <fd-user> <releaseDir>"
+    validate_user "$2"
+    getent passwd "$2" >/dev/null || die "account $2 does not exist"
+    [[ "$(id -u -- "$2")" != "0" ]] || die "account $2 resolves to uid 0"
+    dir="$(resolve_in_tree "$3")" || exit 1
+    chown -R -- "$2:$2" "${dir}"
+    # Владения каталогом релиза МАЛО: чтобы в него войти, нужен +x на КАЖДОМ
+    # каталоге по пути. Панель работает с UMask=0027, поэтому /srv/frostdeploy/
+    # <project> и <project>/releases создаются как 0750 frostdeploy:frostdeploy —
+    # сборщик в эту группу не входит, и сборка падала на первой же команде:
+    #
+    #   cd: /srv/frostdeploy/<project>/releases/<ts>: Permission denied
+    #
+    # Проходимость появлялась только на шаге restart, в applyProjectOwnership,
+    # то есть ПОСЛЕ сборки. На старых серверах это не всплывало: дерево там
+    # создавалось до UMask=0027 и было 0755, проходимым для всех. На любой
+    # свежей установке деплой не проходил ни разу.
+    #
+    # С 2026-09-03 (ROADMAP §6.4) старые деревья ретрофитит harden-host.sh
+    # (секция 8a-bis): он снимает с `<base>/<проект>` и `releases/` world-read,
+    # но НЕ `o+x` — тот несёт доступ Caddy к docroot. То есть после ретрофита
+    # эти каталоги 0751, и групповой `+x` ниже по-прежнему обязателен: чужой
+    # `o+x` мог быть и не выдан, а рассчитывать на него всё равно нельзя.
+    #
+    # Группа, а не o+x: посторонние локальные учётки не получают о дереве ничего,
+    # а конечное состояние совпадает с тем, что и так выставит
+    # applyProjectOwnership (та же группа проекта) — шаги не спорят друг с другом.
+    parent="$(dirname -- "${dir}")"
+    while [[ "${parent}" == */* ]]; do
+      inside=false
+      for root in "${allowed_roots[@]}"; do
+        [[ "${parent}" == "${root}"/* ]] && inside=true && break
+      done
+      [[ "${inside}" == true ]] || break
+      chgrp -- "$2" "${parent}"
+      chmod g+x -- "${parent}"
+      parent="$(dirname -- "${parent}")"
+    done
+    echo "fd-create-user: $2 now owns ${dir} for the build"
+    ;;
+
+  --build-reclaim)
+    [[ $# -eq 3 ]] || die "usage: fd-create-user --build-reclaim <fd-user> <releaseDir>"
+    validate_user "$2"
+    dir="$(resolve_in_tree "$3")" || exit 1
+    # Владельца НЕ принимаем аргументом, а выводим из владельца родительского
+    # каталога: так его нельзя подсунуть, и он по построению совпадает с тем, кто
+    # владеет остальным деревом.
+    owner="$(stat -c '%U' -- "$(dirname -- "${dir}")")"
+    [[ -n "${owner}" ]] || die "cannot determine the owning account of $(dirname -- "${dir}")"
+    [[ "${owner}" != "root" ]] || die "refusing to hand a release tree to root"
+    chown -R -- "${owner}:$2" "${dir}"
+    # g+rX, а не g+rwX: во время работы сайту нужно ЧИТАТЬ свой код, а не менять
+    # его. Записывать он может только в shared/, куда --grant даёт g+rwX.
+    chmod -R g+rX -- "${dir}"
+    echo "fd-create-user: ${dir} returned to ${owner} (group $2, read-only for the site)"
+    ;;
+
+  --remove)
+    [[ $# -eq 2 ]] || die "usage: fd-create-user --remove <fd-user>"
+    validate_user "$2"
+    if getent passwd "$2" >/dev/null; then
+      [[ "$(id -u -- "$2")" != "0" ]] || die "refusing to delete a uid-0 account"
+      host_ns userdel -- "$2" >/dev/null 2>&1 || true
+      echo "fd-create-user: removed $2"
+    else
+      echo "fd-create-user: $2 already absent"
+    fi
+    ;;
+
+  -h|--help|"")
+    sed -n '/^# ─── Usage/,/^set -euo/p' "$0" | sed 's/^#\{1,2\} \{0,1\}//;$d'
+    ;;
+
+  *)
+    [[ $# -eq 1 ]] || die "usage: fd-create-user <fd-user>"
+    validate_user "$1"
+    if getent passwd "$1" >/dev/null; then
+      echo "fd-create-user: $1 already exists"
+      exit 0
+    fi
+    # Fixed flags. Nothing here comes from the caller except the validated name,
+    # so `-o -u 0` and friends are structurally impossible.
+    host_ns useradd --system --no-create-home --shell /usr/sbin/nologin -- "$1" \
+      || explain_passwd_failure "useradd $1"
+    echo "fd-create-user: created $1 (system, nologin, no home)"
+    ;;
+esac

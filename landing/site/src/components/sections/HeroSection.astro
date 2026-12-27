@@ -1,0 +1,489 @@
+---
+/**
+ * HERO — the highest-converting block. Keep it: one clear headline, one
+ * supporting line, one primary CTA (+ optional secondary).
+ *
+ * Four compositions via `layout` (default = `centered`, the original look —
+ * the home page renders byte-for-byte the same without the prop):
+ *
+ *   centered — copy block on a token gradient (or on `image` as a full-bleed
+ *              background with the ink overlay, like `cover` but left-aligned).
+ *   split    — two columns: copy left, `image` right (4:3, rounded). The
+ *              image is the page's ONE eager LCP candidate
+ *              (docs/PERFORMANCE.md §8) — do not add another eager image.
+ *   cover    — `image` stretched over the whole section, darkening overlay
+ *              built on the `ink` token, light (`paper`) copy centered.
+ *   plate    — раскладка лендинга Freim Deploy (landing/prototype-v9): H1 во
+ *              всю ширину контейнера, под ним ряд «лид ← кнопки» по нижнему
+ *              краю, под ним светлая плита (`--color-plate`) с мокапом
+ *              устройства и подпись мелким шрифтом. Мокап на плите — ДВЕ
+ *              картинки (см. SCREEN_BOX ниже), и обе грузятся eager: оболочка
+ *              без скриншота выглядит сломанной рамкой. Правило «один eager
+ *              LCP-кандидат» при этом не нарушено — `fetchpriority="high"`
+ *              стоит только на скриншоте, оболочка едет обычным приоритетом.
+ *
+ * All four keep the SAME data-cms map (hero::badge/title/subtitle/
+ * ctaPrimary/ctaSecondary) — annotations.test.ts sees identical attributes in
+ * every layout. В `plate` бейджа над заголовком в дизайне нет, поэтому
+ * `hero::caption` — подпись ПОД плитой (та самая мелкая строка
+ * прототипа); пока поле пустое — элемент `sr-only` и на ритм не влияет.
+ *
+ * Perf note: with a background image (`centered`+image / `cover`) that image
+ * is usually the LCP element — add a <link rel="preload" as="image"> for it
+ * in BaseLayout's head slot.
+ */
+import { SITE } from '../../config/site';
+import { PRIMARY_CTA } from '../../config/nav';
+import { localeFrom } from '../../i18n';
+import { ui } from '../../i18n/ui';
+import { tEntry } from '../../lib/i18n-content';
+import ContentImage from '../ui/ContentImage.astro';
+import AiPromptButton from '../ui/AiPromptButton.astro';
+import type { ImageSource } from '../../lib/images/resolve';
+import { url } from '../../lib/url';
+import { GITHUB, releaseDate, showStars } from '../../lib/github-stats';
+
+export type HeroLayout = 'centered' | 'split' | 'cover' | 'plate';
+
+interface Props {
+  title?: string;
+  subtitle?: string;
+  image?: ImageSource;
+  imageAlt?: string;
+  /** Composition, see file doc. Default keeps the original look. */
+  layout?: HeroLayout;
+  /** Anchor id; override when a page composes more than one hero (duplicate ids otherwise). */
+  id?: string;
+  /** `true` (default) = this hero's image is THE LCP candidate (eager + fetchpriority=high).
+   *  Pass `false` for any secondary hero on the page — one eager image per page
+   *  (docs/PERFORMANCE.md §8). */
+  priority?: boolean;
+}
+// Client-editable copy lives in the `hero` singleton (CMS portal writes it);
+// explicit props still win for pages that compose their own hero.
+const locale = localeFrom(Astro.currentLocale);
+const L = ui(locale);
+const HERO = await tEntry(locale, 'hero');
+const {
+  title = HERO.title,
+  subtitle = HERO.subtitle,
+  image,
+  imageAlt = SITE.name,
+  layout = 'centered',
+  id = 'hero',
+  priority = true,
+} = Astro.props;
+
+const imgLoading = priority ? 'eager' : 'lazy';
+const imgPriority = priority ? 'high' : 'auto';
+
+const isSplit = layout === 'split';
+const isCover = layout === 'cover';
+const isPlate = layout === 'plate';
+/** Image as full-bleed background: `cover` always, `centered` when given one. */
+const hasBg = !!image && !isSplit && !isPlate;
+/** Light copy over the ink overlay. */
+const light = hasBg;
+
+const secondaryBtn = light
+  ? 'btn-outline border-paper text-paper hover:bg-paper hover:text-ink'
+  : 'btn-outline';
+
+/**
+ * Мокап на плите собран из ДВУХ картинок, а не из одной запечённой.
+ *
+ * `macbook-shell.png` — корпус ноутбука с двумя прозрачными областями: фон
+ * вокруг корпуса и сам экран (вырез повторяет скругления дисплея и обходит
+ * вырез камеры). Скриншот кладётся под оболочку отдельным `<ContentImage>`,
+ * поэтому он остаётся полноценной картинкой Astro: свой srcset, свой avif/
+ * webp и своя резкость на retina. У запечённого варианта этого нет — там
+ * интерфейс панели живёт в тех же пикселях, что и корпус, и вместе с ним
+ * пережимается под ширину плиты.
+ *
+ * ГЕОМЕТРИЯ ВЫРЕЗА (SCREEN_BOX) снята с исходника по градиенту яркости и
+ * пересчитана в проценты от кадра оболочки — числа обязаны совпадать с
+ * константами `SCREEN` и `CROP` в скрипте сборки ассета
+ * (docs/build/mockup.md). Меняешь одно — пересчитай другое, иначе скриншот
+ * уедет из-под рамки.
+ *
+ * Цвет фона оболочки НЕ вычищен до нуля по краю корпуса: кайма пикселей
+ * осталась смешанной с фоном исходного мокапа (#ebebeb). Это осознанно —
+ * попытка «разматировать» её рисует по верхней грани крышки белый ореол.
+ * Плита под мокапом того же тона (`--color-plate`), поэтому шва не видно;
+ * если оболочку когда-нибудь положат на другой фон, кайму надо пересобрать.
+ */
+/**
+ * Строка о релизе — первое, что читается после лида, и стоит она в первом
+ * экране по решению владельца. Это единственная цифра на странице, которая
+ * доказывает, что проект живой, а не заброшен год назад: «последняя версия
+ * вышла вчера, шестьдесят релизов за месяц» отвечает на вопрос до того, как
+ * посетитель его задал. Цифры запекаются на сборке
+ * (`scripts/fetch-github-stats.mjs`), в браузере запросов нет.
+ *
+ * Звёзды здесь не печатаются НИКОГДА — даже выше порога: в первом экране
+ * счётчик подписчиков перетягивает внимание с продукта на популярность.
+ * Их место — бейдж рядом с ссылкой на репозиторий в шапке.
+ */
+const release = {
+  tag: GITHUB.tag,
+  date: releaseDate(locale),
+  pace: GITHUB.releasesInWindow,
+  days: GITHUB.windowDays,
+  href: `${SITE.repo}/releases/latest`,
+};
+
+const SHELL_IMAGE = 'product/macbook-shell.png';
+const SCREEN_BOX = { left: 8.8933, top: 3.5714, width: 81.917, height: 85.2484 };
+/** Что показано на экране. Ключ реестра src/assets/** — не текст, поэтому
+ *  живёт в коде: подмена картинки клиентом идёт через `image` пропом. */
+const screenImage: ImageSource = image ?? 'product/panel-dashboard.png';
+---
+<section
+  id={id}
+  class:list={[
+    'relative overflow-hidden',
+    !isPlate && 'flex items-center',
+    isCover && 'min-h-[92vh]',
+    !isCover && !isPlate && 'min-h-[88vh]',
+    isPlate && 'hero-plate',
+    light && 'text-paper',
+  ]}
+  data-layout={layout}
+>
+  {
+    isPlate ? (
+      <div class="container-page">
+        <h1 class="hero-plate__title" data-cms="hero::title" data-reveal>
+          {title}
+        </h1>
+
+        <div class="hero-plate__row">
+          <div data-reveal style="transition-delay: 80ms">
+            <p class="hero-plate__lead text-muted" data-cms="hero::subtitle">{subtitle}</p>
+            <p class="hero-plate__release">
+              <a
+                href={release.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-goal="github_click"
+                data-goal-source="release"
+                >{release.tag}</a
+              >
+              <span>·</span>
+              {release.date}
+              <span>·</span>
+              {L.releaseLine(release)}
+            </p>
+          </div>
+
+          <div class="hero-plate__actions" data-reveal style="transition-delay: 150ms">
+            <a
+              href={url(PRIMARY_CTA.href)}
+              class="btn btn-primary"
+              data-goal="cta_click"
+              data-goal-source="hero"
+            >
+              <span data-cms="hero::ctaPrimary">{HERO.ctaPrimary}</span>
+              <svg
+                class="hero-plate__arr"
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M2.5 9.5 9.5 2.5M9.5 2.5H4M9.5 2.5V8" />
+              </svg>
+            </a>
+            <AiPromptButton
+              id="ai-hero"
+              label={HERO.ctaSecondary}
+              labelCms="hero::ctaSecondary"
+              source="hero"
+            />
+          </div>
+        </div>
+
+        <div class="hero-plate__plate" data-reveal>
+          <div class="mock">
+            <div
+              class="mock__screen"
+              style={`left:${SCREEN_BOX.left}%;top:${SCREEN_BOX.top}%;width:${SCREEN_BOX.width}%;height:${SCREEN_BOX.height}%`}
+            >
+              <ContentImage
+                src={screenImage}
+                alt={imageAlt}
+                widths={[640, 960, 1280, 1600, 2000]}
+                sizes="(min-width: 1296px) 1120px, 88vw"
+                class="mock__shot"
+                loading={imgLoading}
+                fetchpriority={imgPriority}
+              />
+            </div>
+            {/* Оболочка декоративна: весь смысл кадра несёт скриншот под ней,
+                и второй alt про тот же ноутбук читалка произнесла бы дважды. */}
+            <ContentImage
+              src={SHELL_IMAGE}
+              alt=""
+              widths={[640, 960, 1280, 1600, 2024]}
+              sizes="(min-width: 1296px) 1240px, 96vw"
+              class="mock__shell"
+              loading={imgLoading}
+            />
+          </div>
+        </div>
+
+        <p
+          class:list={['hero-plate__cap text-muted', !HERO.caption && 'sr-only']}
+          data-cms="hero::caption"
+          data-reveal
+          style="transition-delay: 300ms"
+        >
+          {HERO.caption}
+        </p>
+      </div>
+    ) : (
+      <>
+        {!isSplit && (
+          <div class="absolute inset-0 -z-10">
+            {hasBg ? (
+              <>
+                <ContentImage
+                  src={image!}
+                  alt={imageAlt}
+                  widths={[640, 1024, 1600, 2000]}
+                  sizes="100vw"
+                  class="h-full w-full object-cover"
+                  loading={imgLoading}
+                  fetchpriority={imgPriority}
+                />
+                <div class="hero-overlay absolute inset-0" aria-hidden="true" />
+              </>
+            ) : (
+              <div class="h-full w-full bg-gradient-to-br from-surface via-paper to-surface" />
+            )}
+          </div>
+        )}
+
+        <div class="container-page py-24">
+          <div class:list={[isSplit && 'grid gap-12 lg:grid-cols-2 lg:items-center']}>
+            <div class:list={[isCover ? 'mx-auto max-w-3xl text-center' : 'max-w-2xl']}>
+              <p class="eyebrow mb-4" data-cms="hero::badge">{HERO.badge}</p>
+              <h1 class="text-4xl font-bold leading-tight md:text-6xl" data-cms="hero::title">{title}</h1>
+              <p
+                class:list={[
+                  'mt-6 max-w-xl text-lg',
+                  light ? 'text-paper/85' : 'text-muted',
+                  isCover && 'mx-auto',
+                ]}
+                data-cms="hero::subtitle"
+              >
+                {subtitle}
+              </p>
+              <div class:list={['mt-9 flex flex-wrap gap-4', isCover && 'justify-center']}>
+                <a
+                  href={url(PRIMARY_CTA.href)}
+                  class="btn btn-primary px-7 py-3.5"
+                  data-goal="cta_click"
+                  data-goal-source="hero"
+                >
+                  <span data-cms="hero::ctaPrimary">{HERO.ctaPrimary}</span>
+                </a>
+                <a href={url('/#features')} class={`btn ${secondaryBtn} px-7 py-3.5`}>
+                  <span data-cms="hero::ctaSecondary">{HERO.ctaSecondary}</span>
+                </a>
+              </div>
+            </div>
+
+            {isSplit && (
+              <div class="hero-media overflow-hidden rounded-2xl bg-surface">
+                {image ? (
+                  <ContentImage
+                    src={image}
+                    alt={imageAlt}
+                    widths={[640, 960, 1280]}
+                    sizes="(min-width: 1024px) 50vw, 100vw"
+                    class="h-full w-full object-cover"
+                    loading={imgLoading}
+                    fetchpriority={imgPriority}
+                  />
+                ) : (
+                  <div class="h-full w-full bg-gradient-to-br from-surface via-paper to-surface" />
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </>
+    )
+  }
+</section>
+
+<style>
+  /* Darkening overlay on tokens: ink at the bottom (under the copy) fading
+     out upwards — no hard-coded black, so a rebranded palette follows. */
+  .hero-overlay {
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--color-ink) 70%, transparent) 0%,
+      color-mix(in srgb, var(--color-ink) 40%, transparent) 55%,
+      color-mix(in srgb, var(--color-ink) 20%, transparent) 100%
+    );
+  }
+  /* Split: fixed 4:3 frame so the eager image has a box before it arrives —
+     no layout shift when the LCP candidate paints. */
+  .hero-media {
+    aspect-ratio: 4 / 3;
+  }
+
+  /* ══ layout="plate" ═══════════════════════════════════════════════════
+     Геометрия снята с landing/prototype-v9 (.hero / .hero__row /
+     .hero__plate / .hero__cap). Значения — токены и clamp'ы прототипа;
+     хардкода цвета здесь нет, только var(--color-*).                     */
+
+  /* Верхнее поле прототипа отсчитывается от САМОГО ВЕРХА документа
+     (там шапка `position: fixed` и спейсера нет), а у стартера под фикс-
+     шапкой стоит спейсер высотой --hdr-h. Вычитаем его — сумма
+     «спейсер + это поле» всегда равна clamp() прототипа, при любом
+     значении --hdr-h и до того, как скрипт шапки его измерил. */
+  .hero-plate {
+    padding-top: max(0px, calc(clamp(120px, 14vh, 164px) - var(--hdr-h, 5rem)));
+  }
+
+  .hero-plate__title {
+    margin: 0;
+    max-width: 24ch;
+    font-weight: 800;
+    font-size: clamp(2.4rem, 5.9vw, 5.1rem);
+    line-height: 1.03;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+
+  /* Лид слева, кнопки справа, обе колонки по нижнему краю. */
+  .hero-plate__row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2rem clamp(40px, 5vw, 88px);
+    align-items: end;
+    margin-top: 2rem;
+  }
+  @media (max-width: 959px) {
+    .hero-plate__row {
+      grid-template-columns: 1fr;
+      align-items: start;
+    }
+  }
+
+  .hero-plate__lead {
+    margin: 0;
+    max-width: 47ch;
+    font-size: clamp(1.0625rem, 1.25vw, 1.28rem);
+    line-height: 1.62;
+  }
+
+  /* Строка о релизе: моноширинная, тише лида, без плашки — это факт, а не
+     бейдж. Точки-разделители мягче, чем сам текст, чтобы читалась цепочка. */
+  .hero-plate__release {
+    margin: 1rem 0 0;
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    color: var(--color-muted);
+  }
+  .hero-plate__release a {
+    color: var(--color-ink);
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .hero-plate__release span {
+    margin-inline: 0.5em;
+    color: var(--color-line-strong);
+  }
+
+  .hero-plate__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  @media (max-width: 719px) {
+    .hero-plate__actions > .btn {
+      width: 100%;
+    }
+  }
+
+  /* Кнопки прототипа выше и жирнее стартерных (52px / 700 против 40px / 600),
+     а контурная обведена волоском `line-strong`, а не currentColor. Пока это
+     не уехало в .btn глобально — локальная подгонка, см. отчёт. */
+  .hero-plate :global(.btn) {
+    height: 52px;
+    padding: 0 24px;
+    gap: 10px;
+    font-size: 1rem;
+    font-weight: 700;
+    line-height: 1;
+    white-space: nowrap;
+    border: 1px solid transparent;
+  }
+  .hero-plate :global(.btn-primary) {
+    border-color: var(--color-accent);
+  }
+  .hero-plate :global(.btn-outline) {
+    border: 1px solid var(--color-line-strong);
+  }
+
+  .hero-plate__arr {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    transition: transform 0.35s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .hero-plate :global(.btn:hover) .hero-plate__arr {
+    transform: translate(2px, -2px);
+  }
+
+  /* Плита: её фон совпадает с фоном мокапа, поэтому шва по краю картинки не
+     видно и рамка читается как рамка плиты, а не как рамка скриншота.
+     Поле внутри плиты обязательно: ноутбук, упёртый в рамку, читается как
+     обрезанный скриншот, а не как предмет, который на плите лежит. */
+  .hero-plate__plate {
+    margin-top: clamp(48px, 5.5vw, 80px);
+    padding: clamp(20px, 3.2vw, 52px);
+    border-radius: var(--radius-lg);
+    background: var(--color-plate);
+    border: 1px solid var(--color-line);
+  }
+
+  /* Мокап = два слоя. Внизу скриншот в границах выреза, сверху оболочка
+     во весь кадр; проценты приходят инлайном из SCREEN_BOX. */
+  .mock {
+    position: relative;
+    width: 100%;
+  }
+  .mock__screen {
+    position: absolute;
+    overflow: hidden;
+  }
+  .mock :global(.mock__shot) {
+    display: block;
+    width: 100%;
+    height: 100%;
+    /* Скриншот снят ровно в пропорции выреза (1.51), так что `cover` здесь
+       ничего не режет — он страхует подмену картинки клиентом. */
+    object-fit: cover;
+    object-position: top center;
+  }
+  .mock :global(.mock__shell) {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .hero-plate__cap {
+    margin-top: 1.5rem;
+    font-size: 0.9375rem;
+  }
+</style>

@@ -1,0 +1,109 @@
+# ЖИВОЙ ФАЙЛ. Шаблонный юнит съёмщика превью; %i — идентификатор задания.
+#
+# Ставится ROOT'ом из harden-host.sh, а НЕ через fd-install-unit: тот хелпер по
+# контракту требует User= из дерева проекта (fd-<project>) и каталог внутри
+# разрешённых корней — то есть обязан отвергнуть этот юнит. Прецеденты
+# установки root'ом мимо хелпера — fd-portal.service и fd-backup@.service.
+#
+# scripts/dist/fd-screenshot@.service — СИМЛИНК на этот файл: build/assemble.sh
+# кладёт в тарбол scripts/dist/*, а cp разыменовывает симлинки, так что копия
+# ровно одна.
+#
+# Юнит ставится ВСЕГДА, а работает только после `fd-screenshot-setup --install`:
+# без браузера и без юзера fd-screenshot он просто не стартует. Это дешевле,
+# чем ставить юнит из хелпера, — тогда пришлось бы везти файл юнита отдельным
+# каналом мимо подписанного тарбола.
+[Unit]
+Description=Freim Deploy screenshot shooter (%i)
+Documentation=file:///usr/local/lib/frostdeploy/fd-screenshot-run
+
+[Service]
+Type=oneshot
+User=fd-screenshot
+Group=fd-screenshot
+ExecStart=/usr/local/lib/frostdeploy/fd-screenshot-run %i
+# Кадр должен быть читаем группой каталога out/ (она — группа панели, каталог
+# setgid). 0027 = rw-r----- на файлы: панель читает, посторонние — нет.
+UMask=0027
+
+# ─── Привилегии ──────────────────────────────────────────────────────────────
+# Здесь исполняется ЧУЖОЙ JavaScript на хосте, где лежат SSH-ключи ко всем
+# клиентским серверам. Это единственная причина, по которой у съёмки есть свой
+# юнит и свой unix-юзер, а не вызов из процесса панели.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RemoveIPC=yes
+# Писать можно РОВНО в каталог с кадрами. Всё остальное — включая браузер по
+# /var/lib/frostdeploy/chrome — только чтение.
+ReadWritePaths=/var/lib/frostdeploy/screenshots/out
+Environment=HOME=/tmp
+Environment=XDG_CONFIG_HOME=/tmp
+Environment=XDG_CACHE_HOME=/tmp
+
+# ─── Чего здесь НЕТ и почему ────────────────────────────────────────────────
+#
+# RestrictNamespaces — НЕ ставится. Песочница Chrome строится на unprivileged
+# user namespaces (setuid-хелпера chrome_sandbox в сборке headless-shell нет
+# вовсе). Запретив namespaces, мы бы сломали ровно ту защиту, ради которой всё
+# это написано, и остались бы с выбором «--no-sandbox или ничего».
+# NoNewPrivileges при этом песочнице не мешает: CLONE_NEWUSER привилегий не
+# требует.
+#
+# SystemCallFilter — НЕ ставится. Готовые наборы systemd режут clone/unshare с
+# новыми флагами namespace, то есть тот же эффект, что и строкой выше, но
+# молча и с диагностикой в виде SIGSYS.
+#
+# MemoryDenyWriteExecute — НЕ ставится: V8 компилирует JavaScript в машинный
+# код на лету, и запрет W^X убивает браузер на первой же странице.
+#
+# PrivateNetwork — НЕ ставится по очевидной причине: снимаем чужой сайт.
+
+# ─── Сеть ────────────────────────────────────────────────────────────────────
+# ГЛАВНАЯ защита от SSRF стоит НЕ ЗДЕСЬ. Она в паре «панель резолвит и
+# проверяет адрес» + «раннер прибивает резолвинг браузера к этому адресу»
+# (`--host-resolver-rules=MAP <хост> <ip>:443,MAP * ~NOTFOUND`,
+# scripts/fd-screenshot-run), и доказывается канарейкой на каждой съёмке.
+# Директивы ниже — второй слой, а не первый; принимать их за периметр нельзя.
+#
+# Метаданные облака (169.254.169.254 и весь link-local) — самая ценная цель
+# для SSRF из браузера: оттуда отдают временные креды хостера. Легитимной
+# причины у съёмщика туда ходить нет НИКОГДА, поэтому режем ещё и здесь.
+#
+# RFC1918 и loopback здесь НЕ режутся, и это осознанно вдвойне. Во-первых,
+# резолвер часто живёт на 127.0.0.53 (systemd-resolved) или на адресе
+# внутренней сети, и запрет превратил бы съёмку в «DNS не работает» на
+# половине хостов. Во-вторых, канарейка ходит ИМЕННО на 127.0.0.1 — запрети мы
+# петлю здесь, и самопроверка периметра стала бы зелёной по неверной причине:
+# «не достучались» означало бы «юнит не пустил», а не «резолвинг заперт».
+IPAddressAllow=any
+IPAddressDeny=169.254.0.0/16 fe80::/10
+
+# ─── Ресурсы ─────────────────────────────────────────────────────────────────
+# Браузер не имеет права съесть хост панели ради картинки. 1 ГиБ — потолок, за
+# которым страница уже не «тяжёлая», а враждебная.
+MemoryMax=1G
+TasksMax=256
+Nice=10
+IOSchedulingClass=idle
+# Потолок времени дублируется в fd-screenshot-run (`timeout`): у Type=oneshot
+# вся работа — это start job, и TimeoutStartSec здесь реально действует, в
+# отличие от RuntimeMaxSec (см. урок в fd-backup@.service).
+TimeoutStartSec=60
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fd-screenshot

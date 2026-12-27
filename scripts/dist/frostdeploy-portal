@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# frostdeploy-portal — control CLI for the Client Portal on a tarball install
+# (installed to /usr/local/bin/frostdeploy-portal by scripts/dist/install-portal.sh).
+set -euo pipefail
+
+INSTALL_DIR="/opt/frostdeploy"
+PORTAL_DIR="${INSTALL_DIR}/current/portal"
+ENV_FILE="/var/lib/frostdeploy-portal/portal.env"
+SERVICE="fd-portal"
+
+usage() {
+  cat <<EOF
+frostdeploy-portal — manage the Client Portal on this host
+
+  frostdeploy-portal status              systemctl status of the portal
+  frostdeploy-portal logs                follow the portal logs (journalctl -f)
+  frostdeploy-portal restart             restart the portal
+  frostdeploy-portal provision [args]    create a client account; args are passed
+                                         to the bundled provision tool, e.g.:
+      frostdeploy-portal provision \\
+        --email client@example.com \\
+        --frostdeploy-base-url http://127.0.0.1:9000 \\
+        --frostdeploy-project-id <id> \\
+        --repo-owner <owner> --repo-name <repo> --branch main \\
+        --site-url https://site.example.com
+
+  Password, project API key and GitHub PAT are NOT arguments. They are prompted
+  for (hidden), or read as one JSON document from stdin for automation:
+
+      printf '%s' '{"password":"…","frostdeployApiKey":"…","githubPat":"…"}' | \\
+        frostdeploy-portal provision --email …
+
+  There is no "update" command: the portal ships inside the same release as
+  the panel and is updated in lockstep by \`frostdeploy update\`.
+EOF
+}
+
+need_root() {
+  [[ $(id -u) -eq 0 ]] || { echo "This command must be run as root (sudo)." >&2; exit 1; }
+}
+
+cmd="${1:-help}"
+# shellcheck disable=SC2015 # C здесь — `true`, а `shift` при $# > 0 не падает:
+# строка означает «сдвинь, если есть что сдвигать, и не роняй скрипт иначе».
+[[ $# -gt 0 ]] && shift || true
+
+case "$cmd" in
+  status)
+    systemctl status "$SERVICE" --no-pager
+    ;;
+  logs)
+    journalctl -u "$SERVICE" -f
+    ;;
+  restart)
+    need_root
+    systemctl restart "$SERVICE"
+    echo "✔ restarted"
+    ;;
+  provision)
+    need_root
+    # Secrets never travel through argv. A full command line is
+    # readable by ANY process on the box via /proc/<pid>/cmdline (`ps auxww`),
+    # including the unprivileged per-site fd-* users, and it also lands in root's
+    # shell history. `--secrets-stdin` is the provision tool interface.
+    for a in "$@"; do
+      case "$a" in
+        --password|--password=*|--frostdeploy-api-key|--frostdeploy-api-key=*|--github-pat|--github-pat=*)
+          echo "frostdeploy-portal: секреты в аргументах запрещены — они видны в ps и истории shell." >&2
+          echo "  Введи их в приглашениях, либо подай JSON на stdin (см. --help)." >&2
+          exit 1
+          ;;
+      esac
+    done
+    # Read secrets before sourcing env / cd so stdin still belongs to caller.
+    if [[ -t 0 ]]; then
+      read -rsp "Пароль клиента (не отображается): " FD_PW
+      echo >&2
+      read -rsp "API-ключ проекта (не отображается): " FD_API_KEY
+      echo >&2
+      read -rsp "GitHub PAT (не отображается): " FD_GITHUB_PAT
+      echo >&2
+      [[ -n "${FD_PW:-}" && -n "${FD_API_KEY:-}" && -n "${FD_GITHUB_PAT:-}" ]] || {
+        echo "frostdeploy-portal: один из секретов пуст" >&2; exit 1;
+      }
+      SECRET_INPUT=interactive
+    else
+      SECRET_INPUT=stdin
+    fi
+    cd "$PORTAL_DIR"
+    set -a
+    # ENV_FILE is a fixed constant (portal.env under the portal data dir);
+    # this just can't be proven statically by shellcheck.
+    # shellcheck source=/dev/null
+    . "$ENV_FILE"
+    set +a
+    if [[ "$SECRET_INPUT" == interactive ]]; then
+      printf '%s\0%s\0%s' "$FD_PW" "$FD_API_KEY" "$FD_GITHUB_PAT" \
+        | node -e 'let b=[];process.stdin.on("data",c=>b.push(c)).on("end",()=>{const [password,frostdeployApiKey,githubPat]=Buffer.concat(b).toString().split("\0");process.stdout.write(JSON.stringify({password,frostdeployApiKey,githubPat}))})' \
+        | node tools/provision.js --secrets-stdin "$@"
+      unset FD_PW FD_API_KEY FD_GITHUB_PAT
+    else
+      node tools/provision.js --secrets-stdin "$@"
+    fi
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage
+    exit 1
+    ;;
+esac
