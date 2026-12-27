@@ -25,11 +25,16 @@ const ROUTES = [
   ['/en/', 'en'],
   ['/docs/', 'ru'],
   ['/en/docs/', 'en'],
+  ['/en/docs/install/', 'en'],
+  ['/en/docs/first-deploy/', 'en'],
+  ['/en/docs/frostdeploy-json/', 'en'],
+  ['/en/docs/operations/', 'en'],
+
 ];
 // Юрдоки: noindex зависит от LEGAL.placeholder (src/config/legal.ts) — проверяем только сборку.
 const ROUTES_LEGAL = ['/privacy-policy/', '/terms/'];
 const ROUTES_NOINDEX = ['/ui-kit/'];
-const FILES = ['/sitemap-index.xml', '/robots.txt'];
+const FILES = ['/sitemap-index.xml', '/robots.txt', '/pagefind/pagefind-entry.json'];
 
 const failures = [];
 const fail = (route, msg) => failures.push(`${route}: ${msg}`);

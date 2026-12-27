@@ -1,4 +1,5 @@
 ---
+title: "frostdeploy.json"
 обновлено: 2026-12-27
 связано:
   - docs/README.md

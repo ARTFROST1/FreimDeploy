@@ -99,11 +99,11 @@ const hrefOf = (raw: string) => (raw.startsWith('http') ? raw : url(raw));
                   <li class="doc-item">
                     <a
                       class="doc-item__link"
-                      href={`${group.base}/${item.file}.md`}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      href={group.id === 'platform' ? url(`${group.base}/${item.file}/`) : `${group.base}/${item.file}.md`}
+                      target={group.id === 'template' ? '_blank' : undefined}
+                      rel={group.id === 'template' ? 'noopener noreferrer' : undefined}
                     >
-                      {item.file}.md
+                      {item.file}{group.id === 'template' ? '.md' : ''}
                     </a>
                     <span class="doc-item__text">{item.text}</span>
                   </li>

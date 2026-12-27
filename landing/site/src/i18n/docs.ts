@@ -1,27 +1,9 @@
-/**
- * Содержимое раздела документации (`/docs/`, `/en/docs/`).
- *
- * ЧТО ЭТО ЗА СТРАНИЦА. Не портал документации и не генератор: справочник живёт
- * markdown-файлами в публичных репозиториях, и переносить его сюда значило бы
- * завести вторую копию, которая начнёт расходиться с первой на первой же
- * правке. Здесь — вход: что такое платформа, что такое шаблон сайта, как они
- * соединяются, и таблица «страница → что в ней», от которой ссылки ведут в
- * настоящие доки.
- *
- * ПОЧЕМУ В КОДЕ, А НЕ В КОЛЛЕКЦИИ. По той же границе, что и остальной
- * английский контент (см. `src/i18n/index.ts`): это наш текст о нашем
- * продукте, CMS-портал его не правит, а вторая копия схемы ради него сделала
- * бы формы в портале, которых никто не заполняет.
- *
- * ЯЗЫК СПРАВОЧНИКА. Сами markdown-страницы английские — обе половины, и
- * платформа, и шаблон. Русская версия страницы об этом говорит прямо
- * (`refsNote`), а не делает вид, что ссылка ведёт на перевод.
- */
+/** Bilingual docs overview. The detailed guides are published in English. */
 import type { Locale } from './index';
 
 /** Публичные репозитории, в которых лежат справочные страницы. */
 export const DOC_REPOS = {
-  platform: 'https://github.com/ARTFROST1/FreimDeploy/blob/main/docs',
+  platform: '/en/docs',
   template: 'https://github.com/ARTFROST1/FreimSite/blob/main/docs/en',
 } as const;
 
@@ -56,6 +38,7 @@ export interface DocsContent {
 }
 
 const PLATFORM_PAGES = [
+  'install',
   'first-deploy',
   'frostdeploy-json',
   'environment-variables',
@@ -120,13 +103,14 @@ export const DOCS: Record<Locale, DocsContent> = {
     ],
     refsTitle: 'Справочник',
     refsNote:
-      'Страницы справочника лежат в публичных репозиториях обычным markdown и написаны по-английски — обе половины.',
+      'Инструкции по Freim Deploy и FreimSite написаны на английском. В справочнике Freim Deploy есть поиск.',
     groups: [
       {
         id: 'platform',
         title: 'Freim Deploy — платформа',
         base: DOC_REPOS.platform,
         items: [
+          { file: 'install', text: 'Требования, установка и первый вход' },
           { file: 'first-deploy', text: 'От свежей установки до первого сайта на HTTPS' },
           {
             file: 'frostdeploy-json',
@@ -226,13 +210,14 @@ export const DOCS: Record<Locale, DocsContent> = {
     ],
     refsTitle: 'Reference',
     refsNote:
-      'The reference pages live in the public repositories as plain Markdown, English throughout — both halves.',
+      'The Freim Deploy reference is searchable. The FreimSite guides are on GitHub.',
     groups: [
       {
         id: 'platform',
         title: 'Freim Deploy — the platform',
         base: DOC_REPOS.platform,
         items: [
+          { file: 'install', text: 'Server requirements, installation and the first sign-in' },
           { file: 'first-deploy', text: 'From a fresh install to your first site live on HTTPS' },
           {
             file: 'frostdeploy-json',
