@@ -1,4 +1,6 @@
 ---
+title: Documentation
+description: Install Freim Deploy, deploy your first site and operate your own server.
 обновлено: 2026-12-27
 связано:
   - CONTRIBUTING.md
@@ -14,7 +16,6 @@ Everything you need to run Freim Deploy on your own server.
 | Document | What is in it |
 |---|---|
 | [install.md](install.md) | Server requirements, installation and the setup wizard |
-
 | [Contribution guide](../CONTRIBUTING.md) | Build and test the platform locally |
 | [first-deploy.md](first-deploy.md) | From a fresh install to your first site live on HTTPS |
 | [frostdeploy-json.md](frostdeploy-json.md) | **The configuration reference.** How to describe a project: build, start command, static output, monorepos, python workers, several services in one repository |
@@ -35,5 +36,4 @@ Need something to deploy? [FreimSite](https://github.com/ARTFROST1/FreimSite) is
 official site template — Astro 7, SEO-ready, carrying the CMS markup [cms-portal.md](cms-portal.md)
 edits. Click **Use this template** on its page to start a new site from it.
 
-Prefer a browsable page over raw files? [This same index, plus how Freim Deploy and FreimSite fit
-together, is also published as a page.](https://artfrost1.github.io/FreimDeploy/)
+[Read the documentation on the Freim Deploy site](https://artfrost1.github.io/FreimDeploy/en/docs/).

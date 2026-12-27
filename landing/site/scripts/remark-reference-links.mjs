@@ -18,6 +18,8 @@ export function remarkReferenceLinks({ base }) {
         const fragment = anchor ? `#${anchor}` : '';
         if (path.startsWith('../')) {
           node.url = `${repository}${path.slice(3)}${fragment}`;
+        } else if (path === 'README.ru.md') {
+          node.url = `${base}/docs/${fragment}`;
         } else if (path === 'README.md') {
           node.url = `${base}/en/docs/${fragment}`;
         } else if (/^[a-z0-9-]+\.md$/.test(path)) {

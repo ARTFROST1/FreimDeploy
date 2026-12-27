@@ -29,7 +29,6 @@ const ROUTES = [
   ['/en/docs/first-deploy/', 'en'],
   ['/en/docs/frostdeploy-json/', 'en'],
   ['/en/docs/operations/', 'en'],
-
 ];
 // Юрдоки: noindex зависит от LEGAL.placeholder (src/config/legal.ts) — проверяем только сборку.
 const ROUTES_LEGAL = ['/privacy-policy/', '/terms/'];
@@ -68,6 +67,9 @@ for (const [route, lang] of ROUTES) {
     continue;
   }
   checkHtml(route, html, { noindex: false, lang });
+  if ((route === '/docs/' || route === '/en/docs/') && !/<site-search\b/.test(html)) {
+    fail(route, 'оглавление должно открываться в Starlight');
+  }
 }
 
 for (const route of ROUTES_LEGAL) {

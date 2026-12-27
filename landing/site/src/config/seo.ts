@@ -58,14 +58,6 @@ export const SEO: Record<string, PageSeo> = {
     ogImage: '/og/og-default.jpg',
   },
 
-  docs: {
-    title: 'Документация Freim Deploy и FreimSite',
-    description:
-      'Что такое платформа деплоя Freim Deploy, что такое шаблон сайта FreimSite, как они соединяются и где лежит справочник по обоим.',
-    keywords: 'freim deploy документация, freimsite, шаблон сайта astro, деплой на свой сервер',
-    ogImage: '/og/og-default.jpg',
-  },
-
   terms: {
     title: 'Пользовательское соглашение — Freim Deploy',
     description: 'Условия использования сайта и демонстрационной версии панели Freim Deploy.',
@@ -87,20 +79,6 @@ export const SEO_EN: Record<string, PageSeo> = {
     ogTitle: 'Every client site in one panel. No Docker.',
     ogDescription:
       'Connect a GitHub repository — builds, HTTPS, domains and rollbacks take care of themselves.',
-    ogImage: '/og/og-card.jpg',
-    ogImageWidth: 1280,
-    ogImageHeight: 640,
-    ogImageAlt: 'Freim Deploy brand card: “Your own Vercel, on your own server”',
-  },
-
-  docs: {
-    title: 'Freim Deploy & FreimSite — Documentation',
-    description:
-      'What the Freim Deploy self-hosted deploy platform is, what the FreimSite template is, how they connect, and an index of every documentation page for both.',
-    keywords: 'freim deploy docs, freimsite, astro site template, self-hosted deploy',
-    // Обложка по умолчанию (`og-default.jpg`) говорит по-русски — на
-    // английской странице она читается как чужая. Фирменная карточка
-    // англоязычная, поэтому здесь стоит она.
     ogImage: '/og/og-card.jpg',
     ogImageWidth: 1280,
     ogImageHeight: 640,

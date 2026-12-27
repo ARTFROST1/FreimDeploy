@@ -1,11 +1,13 @@
 ---
-/**
- * `/docs/` — документация на языке по умолчанию.
- *
- * Разметка одна на обе локали (`components/pages/DocsPage.astro`), здесь —
- * только маршрут: язык Astro берёт из адреса.
- */
-import DocsPage from '../../components/pages/DocsPage.astro';
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import { Content, frontmatter } from '../../../../../docs/README.ru.md';
+
+const sidebar = [
+  { label: 'Обзор', link: '/docs/' },
+  { label: 'Справочник на английском', link: '/en/docs/' },
+];
 ---
 
-<DocsPage />
+<StarlightPage frontmatter={frontmatter} sidebar={sidebar}>
+  <Content />
+</StarlightPage>

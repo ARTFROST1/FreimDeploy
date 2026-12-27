@@ -139,7 +139,7 @@ export default defineConfig({
         { icon: 'github', label: 'GitHub', href: 'https://github.com/ARTFROST1/FreimDeploy' },
       ],
       sidebar: [
-        { label: 'Documentation overview', link: '/docs/' },
+        { slug: 'docs', label: 'Overview' },
         {
           label: 'Getting started',
           items: ['docs/install', 'docs/first-deploy', 'docs/frostdeploy-json', 'docs/environment-variables'],

@@ -21,7 +21,7 @@
 - [Главная](https://artfrost1.github.io/FreimDeploy/): возможности, безопасность, сравнение с Vercel/Netlify и Coolify/Dokploy/CapRover
 - [Home (English)](https://artfrost1.github.io/FreimDeploy/en/): the same page in English
 - [Живое демо панели](https://artfrost1.github.io/FreimDeploy/demo/): интерфейс на вымышленных данных, без регистрации и без сервера
-- [Документация](https://artfrost1.github.io/FreimDeploy/docs/): что такое платформа и шаблон сайта FreimSite, как они соединяются, оглавление справочника
+- [Документация](https://artfrost1.github.io/FreimDeploy/docs/): справочник по установке, деплою и эксплуатации Freim Deploy
 - [Documentation (English)](https://artfrost1.github.io/FreimDeploy/en/docs/): the same page in English
 
 ## Правовое

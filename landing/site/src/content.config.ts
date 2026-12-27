@@ -134,8 +134,11 @@ const legal = defineCollection({
 const docs = defineCollection({
   loader: glob({
     base: '../../docs',
-    pattern: ['*.md', '!README.md'],
-    generateId: ({ entry }) => `en/docs/${entry.replace(/\.md$/, '')}`,
+    pattern: ['*.md', '!README.ru.md'],
+    generateId: ({ entry }) => {
+      if (entry === 'README.md') return 'en/docs';
+      return `en/docs/${entry.replace(/\.md$/, '')}`;
+    },
   }),
   schema: docsSchema(),
 });

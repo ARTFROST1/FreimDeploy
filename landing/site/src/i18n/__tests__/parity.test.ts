@@ -19,7 +19,6 @@ import { resolve } from 'node:path';
 import { LOCALES } from '../index';
 import { UI } from '../ui';
 import { EN } from '../content.en';
-import { DOCS, DOC_PAGES } from '../docs';
 import { SEO, SEO_EN } from '../../config/seo';
 
 import heroRu from '../../content/home/hero.json';
@@ -131,36 +130,6 @@ function routeKeysOf(dir: string): string[] {
   }
   return keys;
 }
-
-describe('раздел документации', () => {
-  it('во всех локалях один и тот же набор страниц справочника', () => {
-    for (const locale of LOCALES) {
-      for (const group of DOCS[locale].groups) {
-        expect(
-          group.items.map((item) => item.file),
-          `${locale}/${group.id}: список страниц разошёлся`,
-        ).toEqual([...DOC_PAGES[group.id]]);
-      }
-    }
-  });
-
-  it('цепочка и продукты одинаковой длины во всех локалях', () => {
-    for (const locale of LOCALES) {
-      expect(DOCS[locale].chain).toHaveLength(DOCS.ru.chain.length);
-      expect(DOCS[locale].products.map((p) => p.id)).toEqual(DOCS.ru.products.map((p) => p.id));
-    }
-  });
-
-  it('ни одно описание не пустое — пустая ячейка в таблице ссылок бесполезна', () => {
-    for (const locale of LOCALES) {
-      for (const group of DOCS[locale].groups) {
-        for (const item of group.items) {
-          expect(item.text.trim(), `${locale}/${group.id}/${item.file}`).not.toBe('');
-        }
-      }
-    }
-  });
-});
 
 describe('мета страниц', () => {
   it('у каждой английской страницы есть русская пара', () => {
