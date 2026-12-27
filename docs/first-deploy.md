@@ -1,4 +1,5 @@
 ---
+title: "Your first site"
 обновлено: 2026-12-27
 связано:
   - docs/README.md
@@ -7,7 +8,7 @@
 
 This is the path from a freshly installed panel to a live site on HTTPS. It assumes you have already
 run the installer and finished the setup wizard — if not, start with the
-[quick start](../README.md#quick-start).
+[installation guide](install.md).
 
 ## 1. Prepare the repository
 

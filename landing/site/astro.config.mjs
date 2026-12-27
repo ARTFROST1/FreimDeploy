@@ -1,5 +1,8 @@
 import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
+import starlight from '@astrojs/starlight';
+import { unified } from '@astrojs/markdown-remark';
+import { remarkReferenceLinks } from './scripts/remark-reference-links.mjs';
 import tailwindcss from '@tailwindcss/vite';
 
 /**
@@ -118,7 +121,35 @@ export default defineConfig({
     service: { entrypoint: 'astro/assets/services/sharp' },
   },
 
+  markdown: {
+    processor: unified({ remarkPlugins: [[remarkReferenceLinks, { base: SITE_BASE }]] }),
+  },
+
   integrations: [
+    starlight({
+      title: 'Freim Deploy',
+      disable404Route: true,
+      head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: SITE_ORIGIN + SITE_BASE + '/og/og-card.jpg' } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1280' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '640' } },
+      ],
+      customCss: ['./src/styles/docs.css'],
+      social: [
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/ARTFROST1/FreimDeploy' },
+      ],
+      sidebar: [
+        { label: 'Documentation overview', link: '/docs/' },
+        {
+          label: 'Getting started',
+          items: ['docs/install', 'docs/first-deploy', 'docs/frostdeploy-json', 'docs/environment-variables'],
+        },
+        {
+          label: 'Operating Freim Deploy',
+          items: ['docs/domains', 'docs/servers', 'docs/cms-portal', 'docs/operations'],
+        },
+      ],
+    }),
     sitemap({
       /**
        * Языковые пары в карте сайта. Без этого блока `/` и `/en/` уезжают в

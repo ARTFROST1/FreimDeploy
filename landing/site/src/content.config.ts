@@ -1,5 +1,6 @@
 import { defineCollection } from 'astro:content';
-import { file } from 'astro/loaders';
+import { file, glob } from 'astro/loaders';
+import { docsSchema } from '@astrojs/starlight/schema';
 import {
   addressSchema,
   faqItemSchema,
@@ -129,7 +130,18 @@ const legal = defineCollection({
   schema: legalSchema,
 });
 
+// Read the GitHub reference directly so each guide has one Markdown source.
+const docs = defineCollection({
+  loader: glob({
+    base: '../../docs',
+    pattern: ['*.md', '!README.md'],
+    generateId: ({ entry }) => `en/docs/${entry.replace(/\.md$/, '')}`,
+  }),
+  schema: docsSchema(),
+});
+
 export const collections = {
+  docs,
   features,
   faq,
   hero,

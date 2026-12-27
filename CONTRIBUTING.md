@@ -30,7 +30,8 @@ explicit version above the latest existing tag.
 
 The build job has read-only repository access. The publish job in the
 `release-signing` environment uses the built-in GitHub Actions token and the
-environment secret `FD_SIGNING_KEY`. It verifies the signature against the
+environment secret `FD_SIGNING_KEY`. The repository owner approves access to that
+environment before signing. It verifies the signature against the
 public key embedded in the installer before publishing. The release becomes
 available to the updater after all three assets have been uploaded and verified.
 

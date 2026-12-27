@@ -13,6 +13,8 @@ Everything you need to run Freim Deploy on your own server.
 
 | Document | What is in it |
 |---|---|
+| [install.md](install.md) | Server requirements, installation and the setup wizard |
+
 | [Contribution guide](../CONTRIBUTING.md) | Build and test the platform locally |
 | [first-deploy.md](first-deploy.md) | From a fresh install to your first site live on HTTPS |
 | [frostdeploy-json.md](frostdeploy-json.md) | **The configuration reference.** How to describe a project: build, start command, static output, monorepos, python workers, several services in one repository |
